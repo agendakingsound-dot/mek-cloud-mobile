@@ -10,6 +10,9 @@ const PORT = Number(process.env.PORT || 8080);
 const ADMIN_TOKEN = String(process.env.ADMIN_TOKEN || "");
 const API_TOKEN = String(process.env.API_TOKEN || "");
 const SESSION_ID = String(process.env.WHATSAPP_SESSION_ID || "primary");
+const DRY_RUN_ENABLED = /^(1|true|yes|on)$/i.test(
+  String(process.env.MEK_DRY_RUN || "").trim()
+);
 const startedAt = new Date();
 const pool = createPool();
 const messageStore = pool ? new MessageStore(pool) : null;
@@ -28,6 +31,30 @@ app.use((_req, res, next) => {
 
 function uptimeSeconds() {
   return Math.floor((Date.now() - startedAt.getTime()) / 1000);
+}
+
+function publicWhatsAppStatus() {
+  if (whatsapp) return whatsapp.getPublicStatus();
+
+  if (DRY_RUN_ENABLED) {
+    return {
+      status: "DRY_RUN",
+      connected: false,
+      qrAvailable: false,
+      reconnecting: false,
+      lastConnectedAt: null,
+      dryRun: true,
+      socketBlocked: true,
+    };
+  }
+
+  return {
+    status: "INITIALIZING",
+    connected: false,
+    qrAvailable: false,
+    reconnecting: false,
+    lastConnectedAt: null,
+  };
 }
 
 function constantTimeEqual(a, b) {
@@ -160,15 +187,7 @@ app.get("/api/status", async (_req, res) => {
       uptimeSeconds: uptimeSeconds(),
     },
     database,
-    whatsapp: whatsapp
-      ? whatsapp.getPublicStatus()
-      : {
-          status: "INITIALIZING",
-          connected: false,
-          qrAvailable: false,
-          reconnecting: false,
-          lastConnectedAt: null,
-        },
+    whatsapp: publicWhatsAppStatus(),
     adminConfigured: Boolean(ADMIN_TOKEN),
     apiConfigured: Boolean(API_TOKEN),
     messagingApi: true,
@@ -181,7 +200,7 @@ app.get("/api/v1/status", requireApi, (_req, res) => {
   res.json({
     ok: true,
     version: "0.3.0",
-    whatsapp: whatsapp ? whatsapp.getPublicStatus() : { status: "INITIALIZING", connected: false },
+    whatsapp: publicWhatsAppStatus(),
     databaseReady: schemaReady,
     timestamp: new Date().toISOString(),
   });
@@ -310,9 +329,12 @@ app.post("/api/whatsapp/connect", requireAdmin, async (_req, res) => {
     res.json(await whatsapp.connect());
   } catch (error) {
     console.error("[WHATSAPP][CONNECT]", error.message);
-    res.status(500).json({
-      error: "WHATSAPP_CONNECT_FAILED",
-      message: "Não foi possível iniciar a conexão com o WhatsApp.",
+    const dryRunBlocked = error.code === "MEK_DRY_RUN_BLOCKED";
+    res.status(dryRunBlocked ? 409 : 500).json({
+      error: dryRunBlocked ? error.code : "WHATSAPP_CONNECT_FAILED",
+      message: dryRunBlocked
+        ? "Conexão com WhatsApp bloqueada porque MEK_DRY_RUN está habilitado."
+        : "Não foi possível iniciar a conexão com o WhatsApp.",
     });
   }
 });
@@ -362,9 +384,12 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
     });
   } catch (error) {
     console.error("[WHATSAPP][PAIRING_CODE]", error.message);
-    res.status(500).json({
-      error: "PAIRING_CODE_FAILED",
-      message: "Não foi possível gerar o código de pareamento. Tente novamente.",
+    const dryRunBlocked = error.code === "MEK_DRY_RUN_BLOCKED";
+    res.status(dryRunBlocked ? 409 : 500).json({
+      error: dryRunBlocked ? error.code : "PAIRING_CODE_FAILED",
+      message: dryRunBlocked
+        ? "Código de pareamento bloqueado porque MEK_DRY_RUN está habilitado."
+        : "Não foi possível gerar o código de pareamento. Tente novamente.",
     });
   }
 });

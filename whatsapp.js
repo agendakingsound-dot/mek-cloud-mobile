@@ -132,10 +132,13 @@ function mapDeliveryStatus(status) {
 }
 
 export class WhatsAppManager {
-  constructor(pool, authStore, messageStore = null) {
+  constructor(pool, authStore, messageStore = null, { socketFactory = makeWASocket } = {}) {
     this.pool = pool;
     this.authStore = authStore;
     this.messageStore = messageStore;
+    // Ponto de instrumentação usado pelo teste de segurança do dry-run.
+    // Em produção, preserva exatamente a fábrica padrão do Baileys.
+    this.socketFactory = socketFactory;
     this.socket = null;
     this.generation = 0;
     this.reconnectTimer = null;
@@ -271,7 +274,7 @@ export class WhatsAppManager {
     await this.setStatus("CONNECTING", { lastDisconnectReason: null });
     const { state, saveCreds } = await this.authStore.load();
 
-    const sock = makeWASocket({
+    const sock = this.socketFactory({
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
