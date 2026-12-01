@@ -1,13 +1,12 @@
 import crypto from "crypto";
 
-function cleanDigits(value) {
-  return String(value || "").replace(/\D/g, "");
-}
+const DELIVERY_PROGRESS = ["PENDING", "SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"];
 
 export function normalizePhone(value) {
-  let digits = cleanDigits(value);
+  const input = String(value || "").trim();
+  let digits = input.replace(/\D/g, "");
 
-  if ((digits.length === 10 || digits.length === 11) && !digits.startsWith("55")) {
+  if (!input.startsWith("+") && (digits.length === 10 || digits.length === 11)) {
     digits = `55${digits}`;
   }
 
@@ -31,16 +30,27 @@ export class MessageStore {
     this.pool = pool;
   }
 
-  async reserveOutbound({ requestId, phone, remoteJid, content }) {
+  async reserveOutbound({ requestId, phone, remoteJid, content, messageId }) {
     const id = requestId || generateRequestId();
 
     const inserted = await this.pool.query(
-      `INSERT INTO mek_whatsapp_messages
-        (request_id, direction, remote_jid, phone, message_type, content, status, created_at, updated_at)
-       VALUES ($1, 'OUTBOUND', $2, $3, 'TEXT', $4, 'PENDING', NOW(), NOW())
-       ON CONFLICT (request_id) DO NOTHING
+      `INSERT INTO mek_whatsapp_messages AS existing
+        (request_id, direction, remote_jid, phone, message_type, content, whatsapp_message_id, status, created_at, updated_at)
+       VALUES ($1, 'OUTBOUND', $2, $3, 'TEXT', $4, $5, 'PENDING', NOW(), NOW())
+       ON CONFLICT (request_id) DO UPDATE
+       SET status = 'PENDING',
+           whatsapp_message_id = EXCLUDED.whatsapp_message_id,
+           error_code = NULL,
+           error_message = NULL,
+           updated_at = NOW()
+       WHERE existing.direction = 'OUTBOUND'
+         AND existing.status = 'ERROR'
+         AND existing.error_code = 'WHATSAPP_NOT_CONNECTED'
+         AND existing.sent_at IS NULL
+         AND existing.phone = EXCLUDED.phone
+         AND existing.content = EXCLUDED.content
        RETURNING *`,
-      [id, remoteJid, phone, content]
+      [id, remoteJid, phone, content, messageId]
     );
 
     if (inserted.rows[0]) {
@@ -48,27 +58,26 @@ export class MessageStore {
     }
 
     const existing = await this.getByRequestId(id);
+    if (!existing) throw new Error("Reserva concorrente indisponível.");
     return { message: existing, duplicate: true };
   }
 
   async markSent(requestId, whatsappMessageId, rawPayload = null) {
     const result = await this.pool.query(
       `UPDATE mek_whatsapp_messages
-       SET status = 'SENT',
-           whatsapp_message_id = COALESCE($2, whatsapp_message_id),
+       SET status = CASE WHEN status = 'PENDING' THEN 'SENT' ELSE status END,
            raw_payload = COALESCE($3::jsonb, raw_payload),
            sent_at = COALESCE(sent_at, NOW()),
-           updated_at = NOW(),
-           error_code = NULL,
-           error_message = NULL
+           updated_at = NOW()
        WHERE request_id = $1
+         AND whatsapp_message_id = $2
        RETURNING *`,
-      [requestId, whatsappMessageId || null, rawPayload ? JSON.stringify(rawPayload) : null]
+      [requestId, whatsappMessageId, rawPayload ? JSON.stringify(rawPayload) : null]
     );
     return result.rows[0] || null;
   }
 
-  async markError(requestId, error) {
+  async markError(requestId, messageId, error) {
     const errorCode = String(error?.code || error?.name || "SEND_ERROR").slice(0, 100);
     const errorMessage = String(error?.message || "Falha ao enviar mensagem.").slice(0, 1000);
 
@@ -79,8 +88,10 @@ export class MessageStore {
            error_message = $3,
            updated_at = NOW()
        WHERE request_id = $1
+         AND whatsapp_message_id = $4
+         AND status = 'PENDING'
        RETURNING *`,
-      [requestId, errorCode, errorMessage]
+      [requestId, errorCode, errorMessage, messageId]
     );
     return result.rows[0] || null;
   }
@@ -112,10 +123,17 @@ export class MessageStore {
        SET status = $2,
            delivered_at = CASE WHEN $2 IN ('DELIVERED','READ','PLAYED') THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
            read_at = CASE WHEN $2 IN ('READ','PLAYED') THEN COALESCE(read_at, NOW()) ELSE read_at END,
+           error_code = CASE WHEN $2 = 'ERROR' THEN error_code ELSE NULL END,
+           error_message = CASE WHEN $2 = 'ERROR' THEN error_message ELSE NULL END,
            updated_at = NOW()
        WHERE whatsapp_message_id = $1
+         AND direction = 'OUTBOUND'
+         AND (
+           ($2 = 'ERROR' AND status IN ('PENDING', 'SENT'))
+           OR ($2 <> 'PENDING' AND array_position($3::text[], $2) > COALESCE(array_position($3::text[], status), 0))
+         )
        RETURNING *`,
-      [whatsappMessageId, status]
+      [whatsappMessageId, status, DELIVERY_PROGRESS]
     );
     return result.rows[0] || null;
   }

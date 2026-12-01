@@ -1,6 +1,6 @@
 {
   "name": "mek-cloud-mobile",
-  "version": "0.4.0-alpha.2",
+  "version": "0.4.0-alpha.3",
   "private": true,
   "type": "module",
   "description": "MEK Cloud Mobile v0.4.0 experimental - Baileys v7 com roteamento PN/LID nativo, idempotencia e historico PostgreSQL",

@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { readFileSync } from "node:fs";
 import express from "express";
+import { generateMessageIDV2 } from "@whiskeysockets/baileys";
 import { createPool, databaseStatus, ensureSchema } from "./db.js";
 import { PostgresAuthStore } from "./auth-store.js";
 import { normalizePairingPhone, WhatsAppManager } from "./whatsapp.js";
@@ -228,7 +229,7 @@ app.post("/api/v1/messages/text", requireApi, async (req, res) => {
   if (DRY_RUN_ENABLED) {
     return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
   }
-  if (!messageStore || !whatsapp) {
+  if (!schemaReady || !messageStore || !whatsapp) {
     return res.status(503).json({ error: "MESSAGING_NOT_READY" });
   }
 
@@ -254,47 +255,70 @@ app.post("/api/v1/messages/text", requireApi, async (req, res) => {
     return res.status(400).json({ error: "INVALID_REQUEST_ID" });
   }
 
-  const remoteJid = phoneToJid(phone);
+  const remoteJid = phoneToJid(req.body?.phone);
+  const messageId = generateMessageIDV2();
+  let reservation;
 
   try {
-    const reservation = await messageStore.reserveOutbound({
+    reservation = await messageStore.reserveOutbound({
       requestId,
       phone,
       remoteJid,
       content: text,
-    });
-
-    if (reservation.duplicate) {
-      return res.status(200).json({
-        ok: reservation.message?.status !== "ERROR",
-        duplicate: true,
-        requestId,
-        message: reservation.message,
-      });
-    }
-
-    const sendResult = await whatsapp.sendText({ remoteJid, text });
-    const stored = await messageStore.markSent(requestId, sendResult.id, sendResult);
-
-    return res.status(201).json({
-      ok: true,
-      duplicate: false,
-      requestId,
-      whatsappMessageId: sendResult.id,
-      phone,
-      status: stored?.status || "SENT",
-      timestamp: sendResult.timestamp,
+      messageId,
     });
   } catch (error) {
-    console.error("[MESSAGING][SEND]", error.message);
-    try { await messageStore.markError(requestId, error); } catch {}
+    console.error("[MESSAGING][RESERVE]", error.message);
+    return res.status(503).json({ ok: false, requestId, error: "MESSAGE_STORE_UNAVAILABLE" });
+  }
 
-    const statusCode = error.code === "WHATSAPP_NOT_CONNECTED" ? 503 : 500;
-    return res.status(statusCode).json({
+  if (reservation.duplicate) {
+    const previous = reservation.message;
+    if (previous.phone !== phone || previous.content !== text) {
+      return res.status(409).json({ ok: false, requestId, error: "REQUEST_ID_CONFLICT" });
+    }
+    return res.status(200).json({
+      ok: previous.status !== "ERROR",
+      duplicate: true,
+      requestId,
+      message: previous,
+    });
+  }
+
+  let sendResult;
+  try {
+    sendResult = await whatsapp.sendText({ remoteJid, text, messageId });
+  } catch (error) {
+    console.error("[MESSAGING][SEND]", error.message);
+    try { await messageStore.markError(requestId, messageId, error); }
+    catch (storeError) { console.error("[MESSAGING][STORE_ERROR]", storeError.message); }
+    return res.status(error.code === "WHATSAPP_NOT_CONNECTED" ? 503 : 500).json({
       ok: false,
       requestId,
       error: error.code || "SEND_FAILED",
       message: error.message,
+    });
+  }
+
+  try {
+    const stored = await messageStore.markSent(requestId, messageId, sendResult);
+    if (!stored) throw new Error("Reserva da mensagem indisponível.");
+    return res.status(201).json({
+      ok: stored.status !== "ERROR",
+      duplicate: false,
+      requestId,
+      whatsappMessageId: sendResult.id,
+      phone,
+      status: stored.status,
+      timestamp: sendResult.timestamp,
+    });
+  } catch (error) {
+    console.error("[MESSAGING][CONFIRM]", error.message);
+    return res.status(503).json({
+      ok: false,
+      requestId,
+      whatsappMessageId: sendResult.id,
+      error: "MESSAGE_STATE_UNAVAILABLE",
     });
   }
 });

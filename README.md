@@ -1,4 +1,4 @@
-# Android On · MEK Cloud Mobile v0.4.0-alpha.2
+# Android On · MEK Cloud Mobile v0.4.0-alpha.3
 
 Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e API própria para integração com o MEK ERP.
 
@@ -31,7 +31,7 @@ Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e A
 3. Abra o painel MEK Cloud Mobile, autorize com o `ADMIN_TOKEN` e selecione **Gerar código de pareamento**. No Android da conta nova, abra **WhatsApp → Aparelhos conectados → Conectar um aparelho → Vincular com número de telefone** e digite o código. Em outro aparelho, também é possível usar o QR Code.
 4. Confirme o número no painel. Depois valide uma mensagem com um destinatário de teste autorizado. Use um `requestId` exclusivo e confirme a entrega no aparelho.
 
-Execute `npm run check` para validar a sintaxe e rodar os testes locais.
+Execute `npm run check` para validar a sintaxe e rodar os testes. Defina `MEK_TEST_DATABASE_URL` com a conexão de um PostgreSQL de teste para incluir os cenários de concorrência e recibos.
 
 ## API v1
 
@@ -58,7 +58,9 @@ Content-Type: application/json
 }
 ```
 
-O `requestId` é recomendado e deve ser reutilizado em uma repetição da mesma operação. Se a requisição for repetida, o servidor devolve o registro anterior em vez de enviar a mensagem novamente.
+Use o mesmo `requestId` para repetir a mesma operação. Uma repetição com o mesmo destinatário e texto retorna o registro existente. Se a primeira tentativa recebeu `WHATSAPP_NOT_CONNECTED`, aguarde a reconexão e repita com o mesmo identificador. Um número ou texto diferente exige outro identificador.
+
+O status `SENT` indica que o conector retornou um identificador do WhatsApp. Consulte o registro para acompanhar a evolução até `DELIVERED` ou `READ` quando o WhatsApp disponibilizar esses recibos.
 
 ### Consultar uma mensagem
 

@@ -1,13 +1,14 @@
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  isHostedLidUser,
+  isLidUser,
+  jidDecode,
   makeCacheableSignalKeyStore,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
 
-// v0.3.2 DIAGNOSTICO: mantém o Baileys 6.7.24 e o comportamento atual.
-// A única finalidade desta versão é registrar o caminho PN/LID/Signal do envio.
 const logger = pino({ level: "silent" });
 // A versão incluída no Baileys rc14 recebe 405 antes do QR. Esta revisão foi
 // verificada com um socket sem pareamento usando a mesma versão da biblioteca.
@@ -59,11 +60,6 @@ function extractStatusCode(error) {
   );
 }
 
-function sanitizePhone(jid) {
-  if (!jid) return null;
-  return String(jid).split("@")[0].split(":")[0] || null;
-}
-
 export function normalizePairingPhone(value) {
   if (typeof value !== "string" || !/^\+?[\d\s().-]+$/.test(value.trim())) {
     throw new Error("INVALID_PHONE_NUMBER");
@@ -76,7 +72,9 @@ export function normalizePairingPhone(value) {
 }
 
 function getAccountPhone(id) {
-  return /^(\d+)(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/.exec(id || "")?.[1] ?? null;
+  const jid = jidDecode(id);
+  if (!jid || !["s.whatsapp.net", "c.us", "hosted"].includes(jid.server)) return null;
+  return /^\d+$/.test(jid.user) ? jid.user : null;
 }
 
 // Mascara números/LIDs para que screenshots dos logs não exponham os identificadores completos.
@@ -120,16 +118,6 @@ function summarizeKey(key = {}) {
   };
 }
 
-function summarizeDevice(device = {}) {
-  const user = String(device?.user || "");
-  const suffix = user.length > 4 ? user.slice(-4) : user;
-
-  return {
-    user: suffix ? `***${suffix}` : null,
-    device: device?.device ?? null,
-  };
-}
-
 function extractMessageContent(message) {
   const content = message?.message || {};
 
@@ -150,6 +138,7 @@ function extractMessageContent(message) {
 }
 
 function mapDeliveryStatus(status) {
+  if (status == null) return null;
   const value = Number(status);
   if (value === 0) return "ERROR";
   if (value === 1) return "PENDING";
@@ -392,16 +381,15 @@ export class WhatsAppManager {
       if (connection === "connecting") await this.setStatus(qr ? "QR" : "CONNECTING");
 
       if (connection === "open") {
-        const accountPhone = getAccountPhone(sock.user?.id);
+        const accountPhone = getAccountPhone(sock.user?.id) ?? getAccountPhone(state.creds.me?.id);
         if (this.pairingPhone && accountPhone !== this.pairingPhone) {
           this.rejectAccount(sock);
           return;
         }
         this.clearQr();
         const now = new Date();
-        const phone = sanitizePhone(sock.user?.id);
         const displayName = sock.user?.name || null;
-        await this.setStatus("CONNECTED", { phone, displayName, lastConnectedAt: now, lastDisconnectReason: null });
+        await this.setStatus("CONNECTED", { phone: accountPhone, displayName, lastConnectedAt: now, lastDisconnectReason: null });
 
         diag("CONNECTION_OPEN", {
           socketUserId: maskJid(sock.user?.id),
@@ -448,6 +436,7 @@ export class WhatsAppManager {
     });
 
     sock.ev.on("messages.upsert", async ({ messages, type, requestId }) => {
+      if (currentGeneration !== this.generation) return;
       // Diagnóstico ocorre ANTES dos filtros atuais; não altera a persistência.
       for (const message of messages || []) {
         diag("MESSAGE_UPSERT", {
@@ -459,43 +448,51 @@ export class WhatsAppManager {
         });
       }
 
-      if (type !== "notify") return;
+      if (!this.messageStore || type !== "notify") return;
 
       for (const message of messages || []) {
-        if (message?.key?.fromMe) continue;
+        const key = message?.key;
+        const remoteJid = key?.remoteJid;
+        if (!remoteJid || key.fromMe) continue;
 
-        const remoteJid = message?.key?.remoteJid || "";
-        const phone = sanitizePhone(remoteJid);
-        const extracted = extractMessageContent(message);
-
-        console.log("[WHATSAPP] Mensagem recebida:", remoteJid || "origem desconhecida");
-
-        if (this.messageStore && remoteJid) {
+        let phone = getAccountPhone(remoteJid) ?? getAccountPhone(key.remoteJidAlt);
+        if (!phone && (isLidUser(remoteJid) || isHostedLidUser(remoteJid))) {
           try {
-            await this.messageStore.recordInbound({
-              remoteJid,
-              phone,
-              whatsappMessageId: message?.key?.id || null,
-              messageType: extracted.type,
-              content: extracted.text,
-              rawPayload: {
-                key: {
-                  id: message?.key?.id || null,
-                  remoteJid,
-                  participant: message?.key?.participant || null,
-                },
-                pushName: message?.pushName || null,
-                messageTimestamp: message?.messageTimestamp || null,
-              },
-            });
+            const mapped = await sock.signalRepository?.lidMapping?.getPNForLID(remoteJid);
+            phone = getAccountPhone(mapped);
           } catch (error) {
-            console.error("[WHATSAPP][INBOUND_STORE]", error.message);
+            console.error("[WHATSAPP][INBOUND_PHONE]", error.message);
           }
+        }
+        if (currentGeneration !== this.generation) return;
+
+        const extracted = extractMessageContent(message);
+        try {
+          await this.messageStore.recordInbound({
+            remoteJid,
+            phone,
+            whatsappMessageId: key.id || null,
+            messageType: extracted.type,
+            content: extracted.text,
+            rawPayload: {
+              key: {
+                id: key.id || null,
+                remoteJid,
+                remoteJidAlt: key.remoteJidAlt || null,
+                participant: key.participant || null,
+              },
+              pushName: message.pushName || null,
+              messageTimestamp: message.messageTimestamp || null,
+            },
+          });
+        } catch (error) {
+          console.error("[WHATSAPP][INBOUND_STORE]", error.message);
         }
       }
     });
 
     sock.ev.on("messages.update", async (updates) => {
+      if (currentGeneration !== this.generation) return;
       for (const item of updates || []) {
         diag("MESSAGE_UPDATE", {
           key: summarizeKey(item?.key),
@@ -554,53 +551,9 @@ export class WhatsAppManager {
     sock.end?.(new Error("WHATSAPP_ACCOUNT_MISMATCH"));
   }
 
-  async collectPostSendDiagnostics(remoteJid, messageId) {
-    if (!this.socket) return;
-
-    try {
-      if (typeof this.socket.onWhatsApp === "function") {
-        const result = await this.socket.onWhatsApp(remoteJid);
-        diag("ON_WHATSAPP_AFTER_SEND", {
-          messageId,
-          requestedRemoteJid: maskJid(remoteJid),
-          results: Array.isArray(result)
-            ? result.map((item) => ({
-                exists: Boolean(item?.exists),
-                jid: maskJid(item?.jid),
-              }))
-            : result,
-        });
-      }
-    } catch (error) {
-      diag("ON_WHATSAPP_ERROR", {
-        messageId,
-        error: error?.message || String(error),
-      });
-    }
-
-    try {
-      if (typeof this.socket.getUSyncDevices === "function") {
-        // Executado SOMENTE depois do sendMessage, para não interferir no envio testado.
-        const devices = await this.socket.getUSyncDevices([remoteJid], false, false);
-        diag("USYNC_DEVICES_AFTER_SEND", {
-          messageId,
-          requestedRemoteJid: maskJid(remoteJid),
-          count: Array.isArray(devices) ? devices.length : null,
-          devices: Array.isArray(devices) ? devices.map(summarizeDevice) : null,
-        });
-      } else {
-        diag("USYNC_UNAVAILABLE", { messageId });
-      }
-    } catch (error) {
-      diag("USYNC_ERROR", {
-        messageId,
-        error: error?.message || String(error),
-      });
-    }
-  }
-
-  async sendText({ remoteJid, text }) {
-    if (this.status !== "CONNECTED" || !this.socket) {
+  async sendText({ remoteJid, text, messageId }) {
+    const socket = this.socket;
+    if (this.status !== "CONNECTED" || !socket) {
       const error = new Error("WhatsApp não está conectado.");
       error.code = "WHATSAPP_NOT_CONNECTED";
       throw error;
@@ -608,16 +561,19 @@ export class WhatsAppManager {
 
     diag("SEND_BEGIN", {
       requestedRemoteJid: maskJid(remoteJid),
-      socketUserId: maskJid(this.socket.user?.id),
-      socketUserLid: maskJid(this.socket.user?.lid),
+      socketUserId: maskJid(socket.user?.id),
+      socketUserLid: maskJid(socket.user?.lid),
       textLength: String(text || "").length,
     });
 
-    const result = await this.socket.sendMessage(remoteJid, { text });
-
-    if (result?.key?.id && result?.message) {
-      this.cacheOutboundMessage(result.key.id, result.message);
+    const result = await socket.sendMessage(remoteJid, { text }, messageId ? { messageId } : {});
+    const id = result?.key?.id;
+    if (!id || (messageId && id !== messageId)) {
+      const error = new Error("O WhatsApp não confirmou o identificador esperado para a mensagem.");
+      error.code = id ? "WHATSAPP_MESSAGE_ID_MISMATCH" : "WHATSAPP_MESSAGE_ID_MISSING";
+      throw error;
     }
+    if (result.message) this.cacheOutboundMessage(id, result.message);
 
     diag("SEND_RESULT", {
       key: summarizeKey(result?.key),
@@ -626,12 +582,8 @@ export class WhatsAppManager {
       status: result?.status ?? null,
     });
 
-    // Importante: diagnóstico de resolução PN/LID/dispositivos é feito APÓS o envio.
-    // Assim o teste mede o mesmo sendMessage que já estávamos usando.
-    await this.collectPostSendDiagnostics(remoteJid, result?.key?.id || null);
-
     return {
-      id: result?.key?.id || null,
+      id,
       remoteJid: result?.key?.remoteJid || remoteJid,
       fromMe: Boolean(result?.key?.fromMe),
       timestamp: new Date().toISOString(),
