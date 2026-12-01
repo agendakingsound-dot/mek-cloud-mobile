@@ -152,4 +152,59 @@ test("reservas e entregas mantêm o histórico consistente no PostgreSQL", {
     assert.deepEqual(final.delivered_at, receipt.delivered_at);
     assert.deepEqual(final.read_at, receipt.read_at);
   });
+
+  await t.test("caixa de conversas reúne o número conhecido e mantém identificadores sem número separados", async () => {
+    const phone = "5521961016088";
+    await store.reserveOutbound({
+      requestId: "painel-envio",
+      messageId: "painel-outbound",
+      phone,
+      remoteJid: `${phone}@s.whatsapp.net`,
+      content: "painel-amostra, texto anterior",
+    });
+    const latest = await store.recordInbound({
+      remoteJid: "777100000001@lid",
+      phone: "777100000001",
+      whatsappMessageId: "painel-alternativo",
+      messageType: "TEXT",
+      content: "painel-amostra, resposta mais recente",
+      rawPayload: { key: { remoteJidAlt: `${phone}:12@s.whatsapp.net` } },
+    });
+    const unknownJid = "777100000002@lid";
+    await store.recordInbound({
+      remoteJid: unknownJid,
+      phone: "777100000002",
+      whatsappMessageId: "painel-lid-sem-numero",
+      messageType: "TEXT",
+      content: "painel-amostra, identificação pendente",
+    });
+    await store.recordInbound({
+      remoteJid: "status@broadcast",
+      whatsappMessageId: "painel-status",
+      messageType: "TEXT",
+      content: "painel-amostra, status",
+    });
+
+    const page = await store.listConversations({ search: "painel-amostra", limit: 1 });
+    assert.equal(page.conversations[0].key, `jid:${unknownJid}`);
+    assert.equal(page.conversations[0].phone, null);
+    assert.ok(page.nextBefore);
+    const next = await store.listConversations({ search: "painel-amostra", before: page.nextBefore, limit: 1 });
+    assert.equal(next.conversations[0].key, `phone:${phone}`);
+    assert.equal(next.conversations[0].lastId, latest.id);
+    assert.equal(next.nextBefore, null);
+
+    const byPhone = await store.listConversations({ search: "(21) 96101-6088" });
+    assert.deepEqual(byPhone.conversations.map(({ key }) => key), [`phone:${phone}`]);
+    const byOldText = await store.listConversations({ search: "texto anterior" });
+    assert.equal(byOldText.conversations[0].lastContent, latest.content);
+
+    const thread = await store.listConversationMessages(`phone:${phone}`);
+    assert.deepEqual(thread.messages.map(({ direction }) => direction), ["OUTBOUND", "INBOUND"]);
+    const recent = await store.listConversationMessages(`phone:${phone}`, { limit: 1 });
+    assert.deepEqual(recent.messages.map(({ id }) => id), [latest.id]);
+    const earlier = await store.listConversationMessages(`phone:${phone}`, { before: recent.nextBefore, limit: 1 });
+    assert.equal(earlier.messages[0].direction, "OUTBOUND");
+    assert.equal(earlier.nextBefore, null);
+  });
 });

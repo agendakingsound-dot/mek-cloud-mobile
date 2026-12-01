@@ -1,6 +1,28 @@
 import crypto from "crypto";
 
 const DELIVERY_PROGRESS = ["PENDING", "SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"];
+const PHONE_PATTERN = "^[1-9][0-9]{9,14}$";
+const PHONE_JID_PATTERN = "^([1-9][0-9]{9,14})(?:_[0-9]+)?(?::[0-9]+)?@(s[.]whatsapp[.]net|c[.]us|hosted)$";
+const CONVERSATION_ROWS = `
+  WITH identity AS (
+    SELECT id, remote_jid, direction, content, message_type, status, created_at, sent_at, received_at,
+           COALESCE(
+             substring(remote_jid FROM '${PHONE_JID_PATTERN}'),
+             CASE WHEN remote_jid ~ '@(hosted[.])?lid$' THEN
+               COALESCE(
+                 substring(raw_payload #>> '{key,remoteJidAlt}' FROM '${PHONE_JID_PATTERN}'),
+                 CASE WHEN phone ~ '${PHONE_PATTERN}'
+                           AND phone <> substring(remote_jid FROM '^[0-9]+')
+                      THEN phone END
+               )
+             END
+           ) AS contact_phone
+    FROM mek_whatsapp_messages
+    WHERE remote_jid !~ '@(broadcast|newsletter)$'
+  ), chat_messages AS (
+    SELECT *, COALESCE('phone:' || contact_phone, 'jid:' || remote_jid) AS conversation_key
+    FROM identity
+  )`;
 
 export function normalizePhone(value) {
   const input = String(value || "").trim();
@@ -166,6 +188,51 @@ export class MessageStore {
     }
 
     return null;
+  }
+
+  async listConversations({ search = "", before = null, limit = 40 } = {}) {
+    const phoneDigits = search.replace(/\D/g, "");
+    const searchPhone = phoneDigits.length >= 3 && /^[+\d\s().-]+$/.test(search) ? phoneDigits : "";
+    const result = await this.pool.query(
+      `${CONVERSATION_ROWS},
+       latest AS (
+         SELECT conversation_key, MAX(id) AS last_id
+         FROM chat_messages
+         GROUP BY conversation_key
+         HAVING $1 = '' OR BOOL_OR(
+           strpos(lower(conversation_key), lower($1)) > 0
+           OR ($2 <> '' AND strpos(COALESCE(contact_phone, ''), $2) > 0)
+           OR strpos(lower(COALESCE(content, '')), lower($1)) > 0
+         )
+       )
+       SELECT m.conversation_key AS key, m.contact_phone AS phone, m.remote_jid AS jid,
+              m.id AS "lastId", m.content AS "lastContent", m.message_type AS "lastType",
+              m.direction AS "lastDirection", m.status AS "lastStatus",
+              COALESCE(m.sent_at, m.received_at, m.created_at) AS "lastAt"
+       FROM latest
+       JOIN chat_messages m ON m.id = latest.last_id
+       WHERE ($3::bigint IS NULL OR latest.last_id < $3)
+       ORDER BY latest.last_id DESC
+       LIMIT $4`,
+      [search, searchPhone, before, limit + 1]
+    );
+    const conversations = result.rows.slice(0, limit);
+    return { conversations, nextBefore: result.rows.length > limit ? conversations.at(-1).lastId : null };
+  }
+
+  async listConversationMessages(key, { before = null, limit = 50 } = {}) {
+    const result = await this.pool.query(
+      `${CONVERSATION_ROWS}
+       SELECT id, direction, content, message_type, status, created_at, sent_at, received_at
+       FROM chat_messages
+       WHERE conversation_key = $1 AND ($2::bigint IS NULL OR id < $2)
+       ORDER BY id DESC
+       LIMIT $3`,
+      [key, before, limit + 1]
+    );
+    const messages = result.rows.slice(0, limit);
+    const nextBefore = result.rows.length > limit ? messages.at(-1).id : null;
+    return { messages: messages.reverse(), nextBefore };
   }
 
   async list({ phone = null, direction = null, limit = 50 } = {}) {

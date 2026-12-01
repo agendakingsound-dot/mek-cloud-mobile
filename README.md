@@ -1,4 +1,4 @@
-# Android On · MEK Cloud Mobile v0.4.0-alpha.3
+# Android On · MEK Cloud Mobile v0.4.0-alpha.4
 
 Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e API própria para integração com o MEK ERP.
 
@@ -10,6 +10,7 @@ Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e A
 - Envio de mensagens de texto.
 - `requestId` para idempotência e proteção contra duplicidade.
 - Histórico de mensagens de entrada e saída no PostgreSQL.
+- Painel de administração e caixa de conversas com busca, histórico e respostas.
 - Registro de status: PENDING, SENT, SERVER_ACK, DELIVERED, READ, PLAYED e ERROR quando disponíveis.
 - Base pronta para o MEK AI Core na v0.4.0.
 
@@ -32,6 +33,13 @@ Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e A
 4. Confirme o número no painel. Depois valide uma mensagem com um destinatário de teste autorizado. Use um `requestId` exclusivo e confirme a entrega no aparelho.
 
 Execute `npm run check` para validar a sintaxe e rodar os testes. Defina `MEK_TEST_DATABASE_URL` com a conexão de um PostgreSQL de teste para incluir os cenários de concorrência e recibos.
+
+## Painéis
+
+- **Administração** em `/`. Acompanhe o serviço, o banco e a conta do WhatsApp. O `ADMIN_TOKEN` libera o pareamento e os controles da sessão.
+- **Conversas** em `/conversas`. Use a mesma sessão administrativa para buscar pelo número ou pelo texto, acompanhar o histórico e responder a contatos com número identificado. Conversas armazenadas sem um número identificado aparecem para consulta.
+
+A caixa de conversas mostra os registros do MEK Cloud Mobile no PostgreSQL. O histórico que existe apenas no aplicativo do WhatsApp fica no celular.
 
 ## API v1
 

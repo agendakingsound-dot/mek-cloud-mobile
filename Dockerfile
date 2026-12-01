@@ -14,6 +14,7 @@ RUN npm install --omit=dev
 # - single-session-hotfix.js: lock exclusivo da sessão WhatsApp no PostgreSQL
 # - dry-run-hotfix.js: bloqueio total do socket com MEK_DRY_RUN=1
 COPY server.js db.js auth-store.js whatsapp.js message-store.js lid-hotfix.js single-session-hotfix.js dry-run-hotfix.js ./
+COPY public ./public
 COPY test ./test
 
 ENV NODE_ENV=production

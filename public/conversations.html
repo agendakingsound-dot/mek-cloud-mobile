@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Conversas | MEK Cloud Mobile</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <link rel="stylesheet" href="/assets/conversations.css">
+  <script src="/assets/conversations.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="MEK Cloud Mobile, administração">
+        <span class="brand-mark" aria-hidden="true">MEK</span>
+        <span class="brand-name">MEK Cloud Mobile</span>
+      </a>
+      <nav class="primary-nav" aria-label="Área de trabalho">
+        <a href="/">Administração</a>
+        <a href="/conversas" aria-current="page">Conversas</a>
+      </nav>
+    </div>
+  </header>
+  <main id="inbox" class="conversation-page">
+    <div class="conversation-heading">
+      <h1>Conversas</h1>
+      <div class="conversation-actions">
+        <span id="conversation-connection" class="conversation-connection" role="status" hidden></span>
+        <button id="open-new-conversation" class="button button-primary" type="button" hidden>Nova conversa</button>
+        <button id="conversation-sign-out" class="button button-secondary" type="button" hidden>Sair</button>
+      </div>
+    </div>
+
+    <section id="conversation-gate" class="conversation-gate" aria-labelledby="conversation-gate-title">
+      <h2 id="conversation-gate-title">Acesso administrativo</h2>
+      <p>Use o token administrativo para abrir o histórico de conversas.</p>
+      <form id="conversation-login" class="conversation-login">
+        <label class="field">
+          <span>Token administrativo</span>
+          <input id="conversation-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required>
+        </label>
+        <button id="conversation-login-button" class="button button-primary" type="submit">Entrar</button>
+      </form>
+      <p id="conversation-login-status" class="conversation-note" role="status"></p>
+    </section>
+
+    <div id="conversation-workspace" class="conversation-workspace" hidden>
+      <aside class="conversation-sidebar" aria-labelledby="conversation-list-title">
+        <div class="conversation-sidebar-head">
+          <h2 id="conversation-list-title">Histórico</h2>
+          <label class="field conversation-search">
+            <span class="conversation-visually-hidden">Buscar na lista de conversas</span>
+            <input id="conversation-search" type="search" placeholder="Buscar pelo número ou mensagem" maxlength="100" autocomplete="off">
+          </label>
+          <p id="conversation-list-status" class="conversation-note" role="status"></p>
+        </div>
+        <div class="conversation-list-scroll">
+          <ul id="conversation-list" class="conversation-list" aria-label="Conversas"></ul>
+          <button id="load-more-conversations" class="button button-secondary conversation-list-more" type="button" hidden>Carregar mais conversas</button>
+        </div>
+      </aside>
+
+      <section class="conversation-thread" aria-labelledby="conversation-thread-title">
+        <div id="conversation-no-selection" class="conversation-no-selection">
+          <div class="conversation-empty-icon" aria-hidden="true"><span></span></div>
+          <h2>Escolha uma conversa</h2>
+          <p>Selecione um contato na lista para ver as mensagens.</p>
+        </div>
+        <div id="conversation-selected" class="conversation-selected" hidden>
+          <header class="conversation-thread-head">
+            <button id="back-to-conversations" class="button button-secondary conversation-thread-back" type="button">Voltar</button>
+            <div>
+              <h2 id="conversation-thread-title" tabindex="-1"></h2>
+              <p id="conversation-thread-detail"></p>
+            </div>
+          </header>
+          <div id="conversation-log" class="conversation-log" tabindex="0" aria-label="Histórico de mensagens">
+            <button id="load-older-messages" class="button button-secondary conversation-message-more" type="button" hidden>Carregar mensagens anteriores</button>
+            <p id="conversation-thread-status" class="conversation-note conversation-thread-status" role="status"></p>
+            <ol id="conversation-messages" class="conversation-messages" aria-label="Mensagens"></ol>
+          </div>
+          <form id="conversation-composer" class="conversation-composer">
+            <label class="field">
+              <span class="conversation-visually-hidden">Mensagem</span>
+              <textarea id="conversation-draft" rows="2" maxlength="4000" placeholder="Escreva sua mensagem" required></textarea>
+            </label>
+            <button id="conversation-send" class="button button-primary" type="submit" disabled>Enviar</button>
+            <p id="conversation-send-status" class="conversation-note" role="status"></p>
+          </form>
+          <p id="conversation-readonly" class="conversation-readonly" hidden>Para responder, abra uma nova conversa com o número do contato.</p>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="conversation-new-dialog" class="conversation-dialog" aria-labelledby="conversation-new-title">
+    <form id="conversation-new-form">
+      <h2 id="conversation-new-title">Nova conversa</h2>
+      <label class="field">
+        <span>Número do WhatsApp</span>
+        <input id="conversation-new-phone" type="tel" inputmode="tel" autocomplete="off" placeholder="(21) 99999-9999" maxlength="30" required>
+      </label>
+      <p class="form-help">Inclua o DDD. Para números internacionais, comece com + e o DDI.</p>
+      <p id="conversation-new-status" class="conversation-note" role="status"></p>
+      <div class="conversation-dialog-actions">
+        <button id="conversation-new-cancel" class="button button-secondary" type="button">Cancelar</button>
+        <button class="button button-primary" type="submit">Abrir conversa</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

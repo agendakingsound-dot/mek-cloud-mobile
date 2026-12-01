@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#082c29">
+  <title>Administração · MEK Cloud Mobile</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/admin.js" type="module"></script>
+</head>
+<body>
+  <a class="skip-link" href="#conteudo">Ir para o conteúdo</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="MEK Cloud Mobile, administração">
+        <span class="brand-mark" aria-hidden="true">MEK</span>
+        <span class="brand-name">MEK Cloud Mobile</span>
+      </a>
+      <nav class="primary-nav" aria-label="Painéis">
+        <a href="/" aria-current="page">Administração</a>
+        <a href="/conversas">Conversas</a>
+      </nav>
+      <span class="topbar-end" id="topbarAccess" hidden>Acesso ativo</span>
+    </div>
+  </header>
+
+  <main class="admin-main" id="conteudo">
+    <div class="admin-heading">
+      <div>
+        <h1>Administração</h1>
+        <p>Confira a operação do serviço e gerencie a conexão do WhatsApp.</p>
+      </div>
+      <button class="button button-secondary" type="button" id="refreshButton">Atualizar status</button>
+    </div>
+
+    <section class="admin-metrics" aria-label="Disponibilidade dos serviços">
+      <article class="admin-metric">
+        <h2>WhatsApp</h2>
+        <span class="admin-badge" id="whatsappStatus" data-tone="neutral">Consultando</span>
+        <p id="whatsappStatusDetail">Sessão de mensagens</p>
+      </article>
+      <article class="admin-metric">
+        <h2>PostgreSQL</h2>
+        <span class="admin-badge" id="databaseStatus" data-tone="neutral">Consultando</span>
+        <p id="databaseStatusDetail">Histórico de conversas</p>
+      </article>
+      <article class="admin-metric">
+        <h2>Motor de mensagens</h2>
+        <span class="admin-badge" id="engineStatus" data-tone="neutral">Consultando</span>
+        <p id="engineStatusDetail">Versão do serviço</p>
+      </article>
+    </section>
+    <p class="admin-system-notice" id="systemNotice" role="status" hidden></p>
+
+    <div class="admin-grid">
+      <section class="admin-card admin-whatsapp" aria-labelledby="whatsappHeading">
+        <div class="admin-card-header">
+          <h2 id="whatsappHeading">Sessão do WhatsApp</h2>
+          <p>Confira a conta vinculada ou inicie um pareamento.</p>
+        </div>
+
+        <div class="admin-locked" id="whatsappLocked">
+          <div class="admin-locked-mark" aria-hidden="true"></div>
+          <div>
+            <strong>Acesso administrativo necessário</strong>
+            <p>Entre para ver o número vinculado e gerenciar a sessão.</p>
+            <a class="admin-text-link" href="#adminToken">Ir para o campo do token</a>
+          </div>
+        </div>
+
+        <div class="admin-session" id="sessionPanel" hidden>
+          <p class="admin-notice" id="sessionNotice" role="status" hidden></p>
+          <dl class="admin-session-details" id="sessionDetails" hidden>
+            <div>
+              <dt>Número vinculado</dt>
+              <dd id="linkedPhone">—</dd>
+            </div>
+            <div id="linkedNameRow" hidden>
+              <dt>Nome da conta</dt>
+              <dd id="linkedName">—</dd>
+            </div>
+            <div id="lastConnectedRow" hidden>
+              <dt>Última conexão</dt>
+              <dd id="lastConnected">—</dd>
+            </div>
+          </dl>
+
+          <section class="admin-pairing" id="pairingControls" aria-labelledby="pairingHeading" hidden>
+            <h3 id="pairingHeading">Parear dispositivo</h3>
+            <form id="pairingForm">
+              <div class="field">
+                <label for="phoneNumber">Número do WhatsApp</label>
+                <input type="tel" inputmode="tel" autocomplete="tel" id="phoneNumber" placeholder="+55 (21) 99999-9999" required>
+              </div>
+              <div class="admin-actions">
+                <button class="button button-primary" type="submit" id="pairingButton" disabled>Gerar código</button>
+                <button class="button button-secondary" type="button" id="connectButton" disabled>Usar QR Code</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="admin-pair-result" id="pairingBox" aria-labelledby="codeHeading" hidden>
+            <h3 id="codeHeading">Código de pareamento</h3>
+            <div class="admin-code-line">
+              <output class="admin-code" id="pairingCode" tabindex="0"></output>
+              <button class="button button-secondary" type="button" id="copyPairingCode">Copiar código</button>
+            </div>
+            <p>No WhatsApp do celular, abra <strong>Aparelhos conectados</strong>, toque em <strong>Conectar um aparelho</strong> e escolha <strong>Vincular com número de telefone</strong>.</p>
+          </section>
+
+          <section class="admin-pair-result" id="qrPanel" aria-labelledby="qrHeading" hidden>
+            <h3 id="qrHeading">Parear com QR Code</h3>
+            <p>No WhatsApp do celular, abra <strong>Aparelhos conectados</strong>, toque em <strong>Conectar um aparelho</strong> e escaneie o código nesta tela.</p>
+            <img class="admin-qr" id="qrImage" width="250" height="250" alt="QR Code para parear o WhatsApp">
+          </section>
+
+          <div class="admin-session-footer" id="sessionActions" hidden>
+            <button class="button button-danger" type="button" id="logoutButton" disabled>Desconectar WhatsApp</button>
+          </div>
+          <p class="admin-notice" id="message" role="status" hidden></p>
+        </div>
+      </section>
+
+      <aside class="admin-card admin-access" aria-labelledby="accessHeading">
+        <div class="admin-card-header">
+          <h2 id="accessHeading">Acesso ao painel</h2>
+          <p>O acesso vale para os painéis de administração e conversas nesta aba.</p>
+        </div>
+        <form class="admin-access-form" id="adminForm">
+          <div class="field">
+            <label for="adminToken">Token administrativo</label>
+            <input type="password" id="adminToken" placeholder="ADMIN_TOKEN" autocomplete="off" required>
+          </div>
+          <button class="button button-primary" type="submit" id="saveToken">Entrar no painel</button>
+        </form>
+        <div class="admin-access-active" id="accessActive" hidden>
+          <span class="admin-badge" data-tone="good">Sessão ativa</span>
+          <button class="button button-quiet" type="button" id="signOut">Sair do painel</button>
+        </div>
+        <p class="admin-notice" id="accessNotice" role="status" hidden></p>
+      </aside>
+    </div>
+    <p class="admin-updated" id="lastUpdated" hidden></p>
+  </main>
+
+  <dialog class="admin-dialog" id="logoutDialog" aria-labelledby="logoutHeading" aria-describedby="logoutDescription">
+    <form method="dialog">
+      <h2 id="logoutHeading">Desconectar WhatsApp?</h2>
+      <p id="logoutDescription">A sessão do WhatsApp será apagada. Será preciso parear o aparelho novamente.</p>
+      <div class="admin-actions">
+        <button class="button button-secondary" type="submit" value="cancel" autofocus>Cancelar</button>
+        <button class="button button-danger" type="submit" value="disconnect">Desconectar WhatsApp</button>
+      </div>
+    </form>
+  </dialog>
+
+  <noscript><p class="admin-main">Ative o JavaScript para acessar o painel.</p></noscript>
+</body>
+</html>
