@@ -9,6 +9,20 @@ import QRCode from "qrcode";
 // v0.3.2 DIAGNOSTICO: mantém o Baileys 6.7.24 e o comportamento atual.
 // A única finalidade desta versão é registrar o caminho PN/LID/Signal do envio.
 const logger = pino({ level: "silent" });
+// A versão incluída no Baileys rc14 recebe 405 antes do QR. Esta revisão foi
+// verificada com um socket sem pareamento usando a mesma versão da biblioteca.
+const VERIFIED_WEB_VERSION = [2, 3000, 1056491763];
+
+function configuredWhatsAppWebVersion() {
+  const value = process.env.WHATSAPP_WEB_VERSION?.trim();
+  if (!value) return VERIFIED_WEB_VERSION;
+
+  const parts = value.split(".");
+  if (parts.length !== 3 || parts.some(part => !/^\d+$/.test(part) || !Number.isSafeInteger(Number(part)))) {
+    throw new Error("WHATSAPP_WEB_VERSION deve conter três números separados por ponto.");
+  }
+  return parts.map(Number);
+}
 
 class SimpleCache {
   constructor() {
@@ -317,6 +331,7 @@ export class WhatsAppManager {
     }
 
     const sock = this.socketFactory({
+      version: configuredWhatsAppWebVersion(),
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),

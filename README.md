@@ -20,6 +20,7 @@ Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e A
 - `API_TOKEN` — protege a API usada pelo ERP/integrações.
 - `WHATSAPP_SESSION_ID` — opcional; padrão `primary`.
 - `WHATSAPP_PHONE_NUMBER` — opcional. Número da conta a vincular, com DDI, como `+5521999999999`. O painel autenticado preenche esse número e o serviço valida a conta salva e a nova conta vinculada.
+- `WHATSAPP_WEB_VERSION` — opcional. Revisão de protocolo do WhatsApp Web em três partes, como `2.3000.1056491763`. O código usa essa revisão por padrão, verificada com Baileys v7.0.0-rc14 até a geração do QR Code.
 - `MEK_DRY_RUN` — use `1` para verificar o serviço e o PostgreSQL com conexão, envio e exclusão da sessão desativados.
 - `PORT` — padrão `8080`.
 

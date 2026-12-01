@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 test("modo normal preserva a criação do socket WhatsApp", async () => {
   delete process.env.MEK_DRY_RUN;
+  process.env.WHATSAPP_WEB_VERSION = "2.3000.1234567890";
 
   const { WhatsAppManager } = await import("../whatsapp.js");
   await import("../dry-run-hotfix.js");
@@ -29,7 +30,8 @@ test("modo normal preserva a criação do socket WhatsApp", async () => {
   };
 
   const manager = new WhatsAppManager(pool, authStore, null, {
-    socketFactory: () => {
+    socketFactory: (options) => {
+      assert.deepEqual(options.version, [2, 3000, 1234567890]);
       socketCreations += 1;
       return {
         user: null,
