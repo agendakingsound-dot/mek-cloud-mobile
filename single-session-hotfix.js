@@ -15,6 +15,7 @@ const poolStates = new WeakMap();
 
 const originalInitialize = WhatsAppManager.prototype.initialize;
 const originalConnect = WhatsAppManager.prototype.connect;
+const originalLogout = WhatsAppManager.prototype.logoutAndClear;
 const originalGetPublicStatus = WhatsAppManager.prototype.getPublicStatus;
 
 function getInstanceId() {
@@ -317,6 +318,16 @@ WhatsAppManager.prototype.connect = async function connectWithSingleSessionLock(
   }
 
   return originalConnect.call(this);
+};
+
+WhatsAppManager.prototype.logoutAndClear = async function logoutWithSingleSessionLock() {
+  if (!getState(this).held) {
+    const error = new Error("O encerramento exige que esta instância controle a sessão do WhatsApp.");
+    error.code = "WHATSAPP_SESSION_LOCKED";
+    throw error;
+  }
+
+  return originalLogout.call(this);
 };
 
 WhatsAppManager.prototype.getPublicStatus = function getPublicStatusWithSessionLock() {

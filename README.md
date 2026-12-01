@@ -1,8 +1,8 @@
-# MEK Cloud Mobile v0.3.0
+# Android On · MEK Cloud Mobile v0.4.0-alpha.2
 
 Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e API própria para integração com o MEK ERP.
 
-## O que entra na v0.3.0
+## Funcionalidades
 
 - Sessão WhatsApp persistente no PostgreSQL.
 - Pareamento por código ou QR Code.
@@ -19,7 +19,18 @@ Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e A
 - `ADMIN_TOKEN` — protege o painel administrativo e pareamento.
 - `API_TOKEN` — protege a API usada pelo ERP/integrações.
 - `WHATSAPP_SESSION_ID` — opcional; padrão `primary`.
+- `WHATSAPP_PHONE_NUMBER` — opcional. Número da conta a vincular, com DDI, como `+5521999999999`. O painel autenticado preenche esse número e o serviço valida a conta salva e a nova conta vinculada.
+- `MEK_DRY_RUN` — use `1` para verificar o serviço e o PostgreSQL com conexão, envio e exclusão da sessão desativados.
 - `PORT` — padrão `8080`.
+
+## Trocar a conta do WhatsApp na Northflank
+
+1. Configure `WHATSAPP_PHONE_NUMBER` e um novo `WHATSAPP_SESSION_ID` nas variáveis de execução do serviço. O novo identificador permite iniciar o vínculo em uma sessão vazia e preservar os registros existentes no PostgreSQL.
+2. Após implantar, consulte `GET /health` para confirmar que o banco e o esquema estão disponíveis. Em modo de teste, `GET /api/status` mostra `DRY_RUN`. Para parear, use `MEK_DRY_RUN=0`.
+3. Abra o painel MEK Cloud Mobile, autorize com o `ADMIN_TOKEN` e selecione **Gerar código de pareamento**. No Android da conta nova, abra **WhatsApp → Aparelhos conectados → Conectar um aparelho → Vincular com número de telefone** e digite o código. Em outro aparelho, também é possível usar o QR Code.
+4. Confirme o número no painel. Depois valide uma mensagem com um destinatário de teste autorizado. Use um `requestId` exclusivo e confirme a entrega no aparelho.
+
+Execute `npm run check` para validar a sintaxe e rodar os testes locais.
 
 ## API v1
 

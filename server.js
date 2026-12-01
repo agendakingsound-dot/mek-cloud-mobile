@@ -1,15 +1,19 @@
 import crypto from "crypto";
+import { readFileSync } from "node:fs";
 import express from "express";
 import { createPool, databaseStatus, ensureSchema } from "./db.js";
 import { PostgresAuthStore } from "./auth-store.js";
-import { WhatsAppManager } from "./whatsapp.js";
+import { normalizePairingPhone, WhatsAppManager } from "./whatsapp.js";
 import { MessageStore, generateRequestId, normalizePhone, phoneToJid } from "./message-store.js";
 
 const app = express();
+const { version: VERSION } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 const PORT = Number(process.env.PORT || 8080);
 const ADMIN_TOKEN = String(process.env.ADMIN_TOKEN || "");
 const API_TOKEN = String(process.env.API_TOKEN || "");
 const SESSION_ID = String(process.env.WHATSAPP_SESSION_ID || "primary");
+const configuredPhone = (process.env.WHATSAPP_PHONE_NUMBER || "").trim();
+const PAIRING_PHONE = configuredPhone ? normalizePairingPhone(configuredPhone) : null;
 const DRY_RUN_ENABLED = /^(1|true|yes|on)$/i.test(
   String(process.env.MEK_DRY_RUN || "").trim()
 );
@@ -19,6 +23,7 @@ const messageStore = pool ? new MessageStore(pool) : null;
 let schemaReady = false;
 let whatsappReady = false;
 let whatsapp = null;
+let pairingInProgress = false;
 
 app.disable("x-powered-by");
 app.use(express.json({ limit: "1mb" }));
@@ -109,14 +114,27 @@ function validateRequestId(value) {
   return requestId;
 }
 
-function sanitizePairingPhone(value) {
-  return String(value || "").replace(/\D/g, "");
+function whatsappActionError(res, error, fallback) {
+  const failures = {
+    MEK_DRY_RUN_BLOCKED: [409, "A ação está bloqueada enquanto MEK_DRY_RUN estiver habilitado."],
+    WHATSAPP_SESSION_LOCKED: [503, "Aguarde a instância ativa liberar a sessão do WhatsApp."],
+    WHATSAPP_SESSION_BUSY: [409, "Aguarde o encerramento da sessão atual."],
+    WHATSAPP_ACCOUNT_MISMATCH: [409, "A sessão pertence a outro número ou não pôde ser confirmada. Use uma nova sessão para parear o número cadastrado."],
+  };
+  const failure = failures[error.code];
+  if (failure) return res.status(failure[0]).json({ error: error.code, message: failure[1] });
+  return res.status(500).json({ error: fallback });
 }
 
 async function waitForPairingReady(timeoutMs = 15000) {
   const started = Date.now();
 
   while (Date.now() - started < timeoutMs) {
+    if (whatsapp.status === "ACCOUNT_MISMATCH") {
+      const error = new Error("WHATSAPP_ACCOUNT_MISMATCH");
+      error.code = error.message;
+      throw error;
+    }
     if (
       whatsapp?.socket &&
       (whatsapp?.qrDataUrl || whatsapp?.status === "QR" || whatsapp?.status === "CONNECTED")
@@ -142,7 +160,7 @@ async function bootstrapDatabaseAndWhatsApp() {
 
     if (!whatsappReady) {
       const authStore = new PostgresAuthStore(pool, SESSION_ID);
-      whatsapp = new WhatsAppManager(pool, authStore, messageStore);
+      whatsapp = new WhatsAppManager(pool, authStore, messageStore, { pairingPhone: PAIRING_PHONE });
       whatsappReady = true;
       await whatsapp.initialize();
     }
@@ -165,9 +183,9 @@ setInterval(() => {
 app.get("/health", async (_req, res) => {
   const database = await databaseStatus(pool);
 
-  res.status(database.connected ? 200 : 503).json({
+  res.status(database.connected && schemaReady ? 200 : 503).json({
     service: "MEK Cloud Mobile",
-    version: "0.3.0",
+    version: VERSION,
     engine: "ONLINE",
     database,
     schemaReady,
@@ -181,7 +199,7 @@ app.get("/api/status", async (_req, res) => {
 
   res.json({
     name: "MEK Cloud Mobile",
-    version: "0.3.0",
+    version: VERSION,
     engine: {
       status: "ONLINE",
       uptimeSeconds: uptimeSeconds(),
@@ -199,7 +217,7 @@ app.get("/api/status", async (_req, res) => {
 app.get("/api/v1/status", requireApi, (_req, res) => {
   res.json({
     ok: true,
-    version: "0.3.0",
+    version: VERSION,
     whatsapp: publicWhatsAppStatus(),
     databaseReady: schemaReady,
     timestamp: new Date().toISOString(),
@@ -207,6 +225,9 @@ app.get("/api/v1/status", requireApi, (_req, res) => {
 });
 
 app.post("/api/v1/messages/text", requireApi, async (req, res) => {
+  if (DRY_RUN_ENABLED) {
+    return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
+  }
   if (!messageStore || !whatsapp) {
     return res.status(503).json({ error: "MESSAGING_NOT_READY" });
   }
@@ -329,13 +350,7 @@ app.post("/api/whatsapp/connect", requireAdmin, async (_req, res) => {
     res.json(await whatsapp.connect());
   } catch (error) {
     console.error("[WHATSAPP][CONNECT]", error.message);
-    const dryRunBlocked = error.code === "MEK_DRY_RUN_BLOCKED";
-    res.status(dryRunBlocked ? 409 : 500).json({
-      error: dryRunBlocked ? error.code : "WHATSAPP_CONNECT_FAILED",
-      message: dryRunBlocked
-        ? "Conexão com WhatsApp bloqueada porque MEK_DRY_RUN está habilitado."
-        : "Não foi possível iniciar a conexão com o WhatsApp.",
-    });
+    whatsappActionError(res, error, "WHATSAPP_CONNECT_FAILED");
   }
 });
 
@@ -344,15 +359,26 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
     return res.status(503).json({ error: "WHATSAPP_NOT_READY" });
   }
 
-  const phoneNumber = sanitizePairingPhone(req.body?.phoneNumber);
-
-  if (phoneNumber.length < 10 || phoneNumber.length > 15) {
+  let phoneNumber;
+  try {
+    const input = req.body?.phoneNumber ?? "";
+    phoneNumber = normalizePairingPhone(input === "" && PAIRING_PHONE ? PAIRING_PHONE : input);
+  } catch {
     return res.status(400).json({
       error: "INVALID_PHONE_NUMBER",
-      message: "Informe o número completo com DDI, apenas números. Ex.: 5521999999999.",
+      message: "Informe o DDD e o número brasileiro ou inclua o DDI com + para outro país.",
     });
   }
 
+  if (PAIRING_PHONE && phoneNumber !== PAIRING_PHONE) {
+    return res.status(409).json({
+      error: "PAIRING_PHONE_MISMATCH",
+      message: "Use o número cadastrado neste serviço.",
+    });
+  }
+  if (pairingInProgress) {
+    return res.status(409).json({ error: "PAIRING_IN_PROGRESS", message: "Já existe uma solicitação de pareamento em andamento." });
+  }
   if (whatsapp.getPublicStatus().connected) {
     return res.status(409).json({
       error: "WHATSAPP_ALREADY_CONNECTED",
@@ -360,10 +386,14 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
     });
   }
 
+  pairingInProgress = true;
   try {
     await whatsapp.connect();
 
     const ready = await waitForPairingReady();
+    if (whatsapp.getPublicStatus().connected) {
+      return res.status(409).json({ error: "WHATSAPP_ALREADY_CONNECTED", message: "O WhatsApp já está conectado." });
+    }
 
     if (!ready || !whatsapp.socket?.requestPairingCode) {
       return res.status(503).json({
@@ -384,13 +414,9 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
     });
   } catch (error) {
     console.error("[WHATSAPP][PAIRING_CODE]", error.message);
-    const dryRunBlocked = error.code === "MEK_DRY_RUN_BLOCKED";
-    res.status(dryRunBlocked ? 409 : 500).json({
-      error: dryRunBlocked ? error.code : "PAIRING_CODE_FAILED",
-      message: dryRunBlocked
-        ? "Código de pareamento bloqueado porque MEK_DRY_RUN está habilitado."
-        : "Não foi possível gerar o código de pareamento. Tente novamente.",
-    });
+    whatsappActionError(res, error, "PAIRING_CODE_FAILED");
+  } finally {
+    pairingInProgress = false;
   }
 });
 
@@ -403,7 +429,7 @@ app.post("/api/whatsapp/logout", requireAdmin, async (_req, res) => {
     res.json(await whatsapp.logoutAndClear());
   } catch (error) {
     console.error("[WHATSAPP][LOGOUT]", error.message);
-    res.status(500).json({ error: "WHATSAPP_LOGOUT_FAILED" });
+    whatsappActionError(res, error, "WHATSAPP_LOGOUT_FAILED");
   }
 });
 
@@ -453,7 +479,7 @@ app.get("/", (_req, res) => {
   <main class="wrap">
     <section class="card">
       <h1>MEK CLOUD MOBILE</h1>
-      <p class="subtitle">WhatsApp Engine · v0.3.0 · Messaging API</p>
+      <p class="subtitle">Motor WhatsApp · v${VERSION} · API de mensagens</p>
       <div class="row"><span class="label">Engine</span><span id="engineStatus" class="status neutral">CARREGANDO</span></div>
       <div class="row"><span class="label">Database</span><span id="databaseStatus" class="status neutral">CARREGANDO</span></div>
       <div class="row"><span class="label">WhatsApp</span><span id="whatsappStatus" class="status neutral">CARREGANDO</span></div>
@@ -469,7 +495,8 @@ app.get("/", (_req, res) => {
 
       <h3>Opção recomendada: parear neste mesmo celular</h3>
       <div class="controls">
-        <input id="phoneNumber" inputmode="numeric" autocomplete="tel" placeholder="Número com DDI, ex.: 5521999999999">
+        <label for="phoneNumber">Número do WhatsApp</label>
+        <input id="phoneNumber" type="tel" inputmode="tel" autocomplete="tel" placeholder="(21) 99999-9999">
         <button id="pairingButton" class="primary" disabled>GERAR CÓDIGO DE PAREAMENTO</button>
       </div>
 
@@ -488,7 +515,7 @@ app.get("/", (_req, res) => {
       </div>
 
       <img id="qrImage" class="qr" alt="QR Code WhatsApp">
-      <div id="message" class="message"></div>
+      <div id="message" class="message" role="status"></div>
       <div class="small">O ADMIN_TOKEN fica somente nesta aba do navegador via <code>sessionStorage</code>. O código de pareamento é temporário e deve ser usado logo após a geração.</div>
     </section>
   </main>
@@ -508,6 +535,18 @@ app.get("/", (_req, res) => {
     const engineStatus = document.getElementById("engineStatus");
     const databaseStatus = document.getElementById("databaseStatus");
     const whatsappStatus = document.getElementById("whatsappStatus");
+    let adminVerified = false;
+    let adminStatus = null;
+    let actionPending = false;
+
+    function updateControls() {
+      const blocked = !adminVerified || !adminStatus || actionPending || adminStatus.dryRun ||
+        ["WAITING_LOCK", "DISCONNECTING"].includes(adminStatus.status);
+      const canPair = !blocked && !adminStatus.connected && adminStatus.status !== "ACCOUNT_MISMATCH";
+      pairingButton.disabled = !canPair;
+      connectButton.disabled = !canPair;
+      logoutButton.disabled = blocked;
+    }
 
     function setBadge(element, text, kind) {
       element.textContent = text;
@@ -530,14 +569,12 @@ app.get("/", (_req, res) => {
     function hidePairingCode() {
       pairingBox.style.display = "none";
       pairingCodeElement.textContent = "";
-      sessionStorage.removeItem("mekPairingCode");
     }
 
     function showPairingCode(code) {
       pairingCodeElement.textContent = String(code || "").toUpperCase();
       pairingBox.style.display = "block";
       qrImage.style.display = "none";
-      sessionStorage.setItem("mekPairingCode", String(code || ""));
     }
 
     async function api(url, options = {}) {
@@ -586,9 +623,8 @@ app.get("/", (_req, res) => {
         }
 
         if (!data.adminConfigured) {
-          connectButton.disabled = true;
-          pairingButton.disabled = true;
-          logoutButton.disabled = true;
+          adminVerified = false;
+          updateControls();
           setMessage("ADMIN_TOKEN ainda não foi configurado na Northflank.");
         }
       } catch {
@@ -598,25 +634,19 @@ app.get("/", (_req, res) => {
 
     async function verifyAdmin() {
       const token = getToken();
+      adminVerified = false;
+      adminStatus = null;
+      updateControls();
 
-      if (!token) {
-        connectButton.disabled = true;
-        pairingButton.disabled = true;
-        logoutButton.disabled = true;
-        return false;
-      }
+      if (!token) return false;
 
       try {
         await api("/api/admin/verify");
-        connectButton.disabled = false;
-        pairingButton.disabled = false;
-        logoutButton.disabled = false;
+        adminVerified = true;
         setMessage("Acesso administrativo autorizado.");
         return true;
       } catch (error) {
-        connectButton.disabled = true;
-        pairingButton.disabled = true;
-        logoutButton.disabled = true;
+        if (error.status === 401) sessionStorage.removeItem("mekAdminToken");
         setMessage(
           error.status === 503
             ? "ADMIN_TOKEN ainda não foi configurado na Northflank."
@@ -627,13 +657,29 @@ app.get("/", (_req, res) => {
     }
 
     async function refreshAdminStatus() {
-      if (!getToken()) {
+      if (!adminVerified) {
         qrImage.style.display = "none";
         return;
       }
 
       try {
         const status = await api("/api/whatsapp/admin-status");
+        adminStatus = status;
+        updateControls();
+        phoneNumberInput.readOnly = Boolean(status.pairingPhone);
+        if (status.pairingPhone) phoneNumberInput.value = "+" + status.pairingPhone;
+
+        const unavailable = {
+          DRY_RUN: "Modo de teste ativo. A conexão com o WhatsApp está desativada.",
+          ACCOUNT_MISMATCH: "A sessão salva pertence a outro número ou não pôde ser confirmada. Configure uma nova sessão para parear o número cadastrado.",
+          WAITING_LOCK: "Aguardando a instância ativa liberar a sessão do WhatsApp.",
+        }[status.status];
+        if (unavailable) {
+          qrImage.style.display = "none";
+          hidePairingCode();
+          setMessage(unavailable);
+          return;
+        }
 
         if (status.connected) {
           qrImage.style.display = "none";
@@ -666,7 +712,12 @@ app.get("/", (_req, res) => {
           }
         }
       } catch (error) {
+        adminStatus = null;
+        updateControls();
         if (error.status === 401) {
+          adminVerified = false;
+          sessionStorage.removeItem("mekAdminToken");
+          hidePairingCode();
           qrImage.style.display = "none";
         }
       }
@@ -687,14 +738,15 @@ app.get("/", (_req, res) => {
     });
 
     pairingButton.addEventListener("click", async () => {
-      const phoneNumber = phoneNumberInput.value.replace(/\D/g, "");
+      const phoneNumber = phoneNumberInput.value.trim();
 
-      if (phoneNumber.length < 10 || phoneNumber.length > 15) {
-        setMessage("Digite o número completo com DDI, apenas números. Ex.: 5521999999999.");
+      if (!phoneNumber) {
+        setMessage("Informe o número do WhatsApp.");
         return;
       }
 
-      pairingButton.disabled = true;
+      actionPending = true;
+      updateControls();
       hidePairingCode();
       qrImage.style.display = "none";
       setMessage("Gerando código de pareamento...");
@@ -711,7 +763,8 @@ app.get("/", (_req, res) => {
       } catch (error) {
         setMessage(error.message);
       } finally {
-        pairingButton.disabled = false;
+        actionPending = false;
+        updateControls();
       }
     });
 
@@ -728,7 +781,8 @@ app.get("/", (_req, res) => {
     });
 
     connectButton.addEventListener("click", async () => {
-      connectButton.disabled = true;
+      actionPending = true;
+      updateControls();
       hidePairingCode();
       setMessage("Gerando QR Code...");
 
@@ -736,11 +790,12 @@ app.get("/", (_req, res) => {
         await api("/api/whatsapp/connect", { method: "POST" });
         await refreshPublicStatus();
         await refreshAdminStatus();
-        setMessage("QR Code gerado como alternativa ao pareamento por código.");
+        if (!adminStatus?.connected) setMessage("O QR Code será exibido quando estiver disponível.");
       } catch (error) {
         setMessage(error.message);
       } finally {
-        connectButton.disabled = false;
+        actionPending = false;
+        updateControls();
       }
     });
 
@@ -751,7 +806,8 @@ app.get("/", (_req, res) => {
 
       if (!confirmed) return;
 
-      logoutButton.disabled = true;
+      actionPending = true;
+      updateControls();
 
       try {
         await api("/api/whatsapp/logout", { method: "POST" });
@@ -759,24 +815,28 @@ app.get("/", (_req, res) => {
         hidePairingCode();
         setMessage("Sessão do WhatsApp removida.");
         await refreshPublicStatus();
+        await refreshAdminStatus();
       } catch (error) {
         setMessage(error.message);
       } finally {
-        logoutButton.disabled = false;
+        actionPending = false;
+        updateControls();
       }
     });
 
-    const savedPairingCode = sessionStorage.getItem("mekPairingCode");
-    if (savedPairingCode) showPairingCode(savedPairingCode);
+    sessionStorage.removeItem("mekPairingCode");
 
     async function tick() {
       await refreshPublicStatus();
       await refreshAdminStatus();
     }
 
-    verifyAdmin();
-    tick();
-    setInterval(tick, 2500);
+    async function poll() {
+      await tick();
+      setTimeout(poll, 2500);
+    }
+
+    verifyAdmin().then(poll);
   </script>
 </body>
 </html>`);
@@ -787,7 +847,7 @@ app.use((_req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[MEK] Cloud Mobile v0.3.0 online na porta ${PORT}`);
+  console.log(`[MEK] Cloud Mobile v${VERSION} online na porta ${PORT}`);
   console.log(`[MEK] DATABASE_URL: ${pool ? "configurada" : "não configurada"}`);
   console.log(`[MEK] ADMIN_TOKEN: ${ADMIN_TOKEN ? "configurado" : "não configurado"}`);
   console.log(`[MEK] API_TOKEN: ${API_TOKEN ? "configurado" : "não configurado"}`);

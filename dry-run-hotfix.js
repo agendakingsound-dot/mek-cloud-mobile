@@ -71,6 +71,11 @@ if (DRY_RUN) {
       throw error;
     };
 
+  WhatsAppManager.prototype.logoutAndClear = async function logoutDryRun() {
+    const error = new Error("Exclusão da sessão bloqueada enquanto MEK_DRY_RUN estiver habilitado.");
+    error.code = "MEK_DRY_RUN_BLOCKED";
+    throw error;
+  };
 
   WhatsAppManager.prototype.getPublicStatus =
     function getPublicStatusDryRun() {

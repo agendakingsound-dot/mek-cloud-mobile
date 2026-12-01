@@ -27,6 +27,9 @@ test("MEK_DRY_RUN bloqueia toda criação de socket WhatsApp", async () => {
       authStoreAccesses += 1;
       throw new Error("O dry-run não deve carregar credenciais WhatsApp.");
     },
+    clear: async () => {
+      authStoreAccesses += 1;
+    },
   };
 
   const manager = new WhatsAppManager(pool, authStore, null, {
@@ -55,8 +58,13 @@ test("MEK_DRY_RUN bloqueia toda criação de socket WhatsApp", async () => {
     manager.connect(),
     (error) => error?.code === "MEK_DRY_RUN_BLOCKED"
   );
+  await assert.rejects(
+    manager.logoutAndClear(),
+    (error) => error?.code === "MEK_DRY_RUN_BLOCKED"
+  );
 
   assert.equal(socketCreations, 0);
+  assert.equal(authStoreAccesses, 0);
   assert.equal(manager.getPublicStatus().status, "DRY_RUN");
   assert.equal(manager.getPublicStatus().connected, false);
   assert.equal(manager.getPublicStatus().socketBlocked, true);
