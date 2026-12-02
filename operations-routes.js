@@ -1,0 +1,259 @@
+import express from "express";
+import { AUDIENCES, OperationsError, RULES, STAGES } from "./operations-store.js";
+import { normalizePairingPhone } from "./whatsapp.js";
+
+const TEMPLATE = /^[a-z0-9_]{1,128}$/;
+const LANGUAGE = /^[a-z]{2,3}(?:_[A-Z]{2})?$/;
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const MARKETING = "MARKETING";
+const UTILITY = "UTILITY";
+
+function fail(code, message, status = 400) {
+  throw new OperationsError(code, message, status);
+}
+
+function field(value, limit, label, required = false) {
+  if (typeof value === "string" && value.trim().length <= limit && (!required || value.trim())) {
+    return value.trim();
+  }
+  return fail("INVALID_FIELD", `Informe ${label} com até ${limit} caracteres.`);
+}
+
+function phone(value) {
+  if (typeof value === "string") {
+    try { return normalizePairingPhone(value); } catch {}
+  }
+  return fail("INVALID_PHONE_NUMBER", "Informe um número com DDD ou inclua o DDI com +.");
+}
+
+function leadOptions(data) {
+  const { stage, marketingOptIn, consentSource } = data;
+  if (!STAGES.includes(stage)) fail("INVALID_STAGE", "Selecione uma etapa válida para o contato.");
+  if (typeof marketingOptIn !== "boolean") fail("INVALID_CONSENT", "Informe se há autorização para campanhas.");
+  return {
+    stage, marketingOptIn,
+    consentSource: marketingOptIn ? field(consentSource, 160, "a origem da autorização", true) : null,
+  };
+}
+
+function template(data, required) {
+  const templateName = typeof data.templateName === "string" ? data.templateName.trim() : "";
+  if ((templateName || required) && !TEMPLATE.test(templateName)) {
+    fail("INVALID_TEMPLATE", "Informe o nome do modelo do WhatsApp usando letras minúsculas, números ou sublinhado.");
+  }
+  const language = data.language ?? "pt_BR";
+  if (typeof language !== "string" || !LANGUAGE.test(language)) {
+    fail("INVALID_LANGUAGE", "Informe o código do idioma, como pt_BR.");
+  }
+  return { templateName, language };
+}
+
+function page(query, cursor, fallback) {
+  const before = query.before ?? null;
+  const limit = query.limit === undefined ? fallback : Number(query.limit);
+  if ((before !== null && (typeof before !== "string" || !cursor.test(before))) ||
+      (query.limit !== undefined && typeof query.limit !== "string") ||
+      !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    fail("INVALID_PAGE", "A consulta de paginação é inválida.");
+  }
+  return { before, limit };
+}
+
+async function checkTemplate(meta, model, category, dryRun) {
+  if (dryRun) fail("MEK_DRY_RUN_BLOCKED", "Envios bloqueados neste ambiente de teste.", 409);
+  if (meta.getChannelStatus().whatsappBusiness.status !== "CONFIGURED") {
+    fail("WHATSAPP_BUSINESS_SETUP_REQUIRED", "Configure o WhatsApp Business Platform para ativar os envios.", 409);
+  }
+  let item;
+  try {
+    item = await meta.approvedTemplate(model);
+  } catch (error) {
+    if (error.code === "META_TEMPLATE_NOT_APPROVED" || error.code === "META_TEMPLATE_UNSUPPORTED") {
+      fail(error.code, "Use um modelo aprovado no idioma selecionado e compatível com envio sem campos variáveis.", 409);
+    }
+    console.error("[OPERATIONS][META_TEMPLATE]", error.code || error.name);
+    fail("META_UNAVAILABLE", "A configuração do modelo não pôde ser confirmada na Meta.", 503);
+  }
+  if (!item || item.category !== category) {
+    fail("META_TEMPLATE_CATEGORY", category === MARKETING
+      ? "Selecione um modelo aprovado da categoria Marketing."
+      : "Selecione um modelo aprovado da categoria Utilidade.", 409);
+  }
+}
+
+export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, meta, dryRun }) {
+  const router = express.Router();
+  router.use(requireAdmin);
+  router.use((_req, res, next) => {
+    if (!ready()) return res.status(503).json({
+      error: "OPERATIONS_NOT_READY", message: "O banco da operação está indisponível.",
+    });
+    next();
+  });
+
+  router.get("/operations", async (_req, res) => {
+    const [metrics, rules, channelActivity] = await Promise.all([
+      store.getSummary(), store.listRules(),
+      store.getChannelActivity(process.env.META_WHATSAPP_PHONE_NUMBER_ID, process.env.META_PAGE_ID),
+    ]);
+    const channels = { whatsapp: whatsappStatus(), ...meta.getChannelStatus() };
+    for (const key of ["whatsappBusiness", "messenger", "facebook"]) {
+      const lastEventAt = channelActivity[key === "facebook" ? "messenger" : key];
+      if (channels[key].status === "CONFIGURED" && lastEventAt) channels[key] = { status: "ACTIVE", lastEventAt };
+    }
+    res.json({ metrics, channels, rules, dryRun });
+  });
+
+  router.get("/leads", async (req, res) => {
+    const search = field(req.query.search ?? "", 100, "um termo de busca");
+    res.json(await store.listLeads({ ...page(req.query, /^[1-9]\d{9,14}$/, 50), search }));
+  });
+
+  router.post("/leads", async (req, res) => {
+    const data = req.body ?? {};
+    const lead = await store.saveLead({
+      ...leadOptions(data), phone: phone(data.phone), name: field(data.name ?? "", 120, "o nome"),
+    });
+    res.json({ lead });
+  });
+
+  router.post("/leads/import", async (req, res) => {
+    const data = req.body ?? {};
+    const options = leadOptions(data);
+    if (!Array.isArray(data.contacts) || !data.contacts.length || data.contacts.length > 1000) {
+      fail("INVALID_IMPORT", "Informe de 1 a 1.000 contatos por importação.");
+    }
+    const unique = new Map();
+    for (const input of data.contacts) {
+      const normalized = phone(input?.phone);
+      const name = field(input?.name ?? "", 120, "o nome");
+      unique.set(normalized, { ...options, phone: normalized, name });
+    }
+    const contacts = [...unique.values()].sort((a, b) => a.phone.localeCompare(b.phone));
+    res.status(201).json({ imported: await store.importLeads(contacts) });
+  });
+
+  router.get("/campaigns", async (_req, res) => {
+    res.json({ campaigns: await store.listCampaigns() });
+  });
+
+  router.post("/campaigns", async (req, res) => {
+    const data = req.body ?? {};
+    if (!AUDIENCES.includes(data.audience)) fail("INVALID_AUDIENCE", "Selecione um público válido.");
+    const campaign = await store.createCampaign({
+      ...template(data, true), name: field(data.name, 100, "o nome da campanha", true), audience: data.audience,
+    });
+    res.status(201).json({ campaign });
+  });
+
+  router.param("id", (req, _res, next, id) => {
+    if (!UUID.test(id)) return next(new OperationsError("CAMPAIGN_NOT_FOUND", "Campanha não encontrada.", 404));
+    next();
+  });
+
+  async function findCampaign(id) {
+    const campaign = await store.getCampaign(id);
+    if (!campaign) fail("CAMPAIGN_NOT_FOUND", "Campanha não encontrada.", 404);
+    return campaign;
+  }
+
+  router.get("/campaigns/:id", async (req, res) => {
+    const options = page(req.query, /^[1-9]\d{0,17}$/, 40);
+    const campaign = await findCampaign(req.params.id);
+    const [eligibleContacts, queue] = await Promise.all([
+      campaign.status === "DRAFT" ? store.countAudience(campaign.audience) : null,
+      store.listCampaignJobs(campaign.id, options),
+    ]);
+    res.json({ campaign, eligibleContacts, ...queue });
+  });
+
+  router.post("/campaigns/:id/start", async (req, res) => {
+    const campaign = await findCampaign(req.params.id);
+    if (campaign.status === "RUNNING") return res.json({ campaign });
+    if (campaign.status === "COMPLETED") fail("CAMPAIGN_COMPLETED", "Esta fila já foi concluída.", 409);
+    const expected = req.body?.expectedAudienceCount;
+    if (campaign.status === "DRAFT" && (!Number.isSafeInteger(expected) || expected < 1)) {
+      fail("AUDIENCE_CONFIRMATION_REQUIRED", "Confirme a quantidade de contatos antes de iniciar.");
+    }
+    await checkTemplate(meta, campaign, MARKETING, dryRun);
+    res.json({ campaign: await store.startCampaign(campaign.id, expected) });
+  });
+
+  router.post("/campaigns/:id/pause", async (req, res) => {
+    const campaign = await store.pauseCampaign(req.params.id);
+    if (!campaign) fail("CAMPAIGN_NOT_FOUND", "Campanha não encontrada.", 404);
+    res.json({ campaign });
+  });
+
+  router.put("/automations/:kind", async (req, res) => {
+    const { kind } = req.params;
+    if (!RULES.includes(kind)) fail("RULE_NOT_FOUND", "Automação não encontrada.", 404);
+    const data = req.body ?? {};
+    const { enabled, delayMinutes } = data;
+    const max = kind === "WELCOME" ? 1439 : 365 * 24 * 60;
+    if (typeof enabled !== "boolean" || !Number.isInteger(delayMinutes) || delayMinutes < 0 || delayMinutes > max) {
+      fail("INVALID_RULE", `Informe um prazo entre 0 e ${max} minutos.`);
+    }
+    const model = template(data, enabled);
+    if (enabled) await checkTemplate(meta, model, kind === "REMARKETING" ? MARKETING : UTILITY, dryRun);
+    res.json({ rule: await store.saveRule(kind, { ...model, enabled, delayMinutes }) });
+  });
+
+  router.use((error, _req, res, _next) => {
+    if (error instanceof OperationsError) return res.status(error.status).json({ error: error.code, message: error.message });
+    console.error("[OPERATIONS][API]", error.code || error.name);
+    res.status(503).json({ error: "OPERATIONS_UNAVAILABLE", message: "Não foi possível concluir a operação." });
+  });
+  return router;
+}
+
+export function startOperationsWorker({ store, ready, meta, dryRun }) {
+  if (dryRun || meta.getChannelStatus().whatsappBusiness.status !== "CONFIGURED") return;
+  let running = false;
+  const approved = new Map();
+  setInterval(async () => {
+    if (!ready() || running) return;
+    running = true;
+    let job;
+    let sending = false;
+    try {
+      job = await store.claimJob();
+      if (!job) return;
+      const key = `${job.templateName}:${job.language}`;
+      let cached = approved.get(key);
+      if (!cached || cached.until <= Date.now()) {
+        if (approved.size >= 100) approved.clear();
+        cached = { item: await meta.approvedTemplate(job), until: Date.now() + 60_000 };
+        approved.set(key, cached);
+      }
+      const category = job.campaignId || job.ruleKind === "REMARKETING" ? MARKETING : UTILITY;
+      if (cached.item?.category !== category) {
+        await store.settleJob(job.id, { status: "FAILED", error: "Categoria do modelo incompatível com este envio." });
+        return;
+      }
+      if (!await store.canSendJob(job)) {
+        await store.deferOrSkipJob(job.id);
+        return;
+      }
+      sending = true;
+      const { messageId } = await meta.sendWhatsAppTemplate({ ...job, reference: `mek-ops-${job.id}` });
+      await store.settleJob(job.id, { status: "SUBMITTED", messageId });
+    } catch (error) {
+      console.error("[OPERATIONS][QUEUE]", error.code || error.name);
+      if (!job) return;
+      try {
+        const retry = error.retryable && job.attempts < 4 && (!sending || !error.uncertain);
+        const delay = Math.min(3600, Math.max(error.retryAfterSeconds || 0, 15 * 2 ** job.attempts));
+        await store.settleJob(job.id, retry
+          ? { status: "PENDING", retryAfterSeconds: delay, error: "Meta temporariamente indisponível." }
+          : sending && error.uncertain !== false
+            ? { status: "UNCERTAIN", error: "A tentativa terminou sem confirmação. Aguarde o retorno da Meta." }
+            : { status: "FAILED", error: "A Meta recusou o modelo ou envio. Confira o canal e o modelo." });
+      } catch (storeError) {
+        console.error("[OPERATIONS][QUEUE_STATE]", storeError.code || storeError.name);
+      }
+    } finally {
+      running = false;
+    }
+  }, 1000).unref();
+}

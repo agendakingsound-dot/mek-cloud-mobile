@@ -51,6 +51,7 @@ const messageTypeLabels = {
 };
 const messageStatusLabels = {
   PENDING: "Em processamento",
+  SUBMITTED: "Aceita para envio",
   SENT: "Enviada",
   SERVER_ACK: "Confirmada pelo WhatsApp",
   DELIVERED: "Entregue",
@@ -64,6 +65,10 @@ const sendErrors = {
   REQUEST_ID_CONFLICT: "O envio anterior já está registrado. Confira o histórico da conversa.",
   INVALID_PHONE_NUMBER: "Confira o número de destino.",
   INVALID_MESSAGE: "Escreva uma mensagem de até 4.000 caracteres.",
+  INVALID_MESSENGER_MESSAGE: "Escreva uma mensagem de até 2.000 caracteres para o Messenger.",
+  MESSENGER_REPLY_UNAVAILABLE: "O Messenger recebe respostas por até 24 horas após a última mensagem do contato.",
+  MESSENGER_SEND_UNCONFIRMED: "O Messenger ainda não confirmou o envio. Confira o histórico.",
+  MESSENGER_SEND_FAILED: "A Meta recusou o envio. Confira a conexão da Página.",
   MESSAGE_STATE_UNAVAILABLE: "A resposta do WhatsApp chegou. Aguarde a atualização do histórico para verificar o envio.",
 };
 const state = {
@@ -232,9 +237,17 @@ function formatPhone(phone) {
 function titleFor(contact) {
   if (contact.phone) return formatPhone(contact.phone);
   const jid = contact.jid || contact.key.slice(4);
-  const label = jid.endsWith("@g.us") ? "Grupo" : "Contato";
+  const label = isMessenger(contact) ? "Messenger" : jid.endsWith("@g.us") ? "Grupo" : "Contato";
   const identifier = jid.split("@", 1)[0];
   return identifier ? `${label} · ${identifier}` : label;
+}
+
+function isMessenger(contact) {
+  return /^jid:[1-9]\d{3,29}@messenger$/.test(contact?.key || "");
+}
+
+function replyTarget(contact) {
+  return Boolean(contact?.phone) || isMessenger(contact);
 }
 
 function contentFor(content, type) {
@@ -323,13 +336,19 @@ function draftFor(key) {
 
 function updateComposer() {
   const active = state.active;
-  if (!active?.contact.phone) return;
+  if (!replyTarget(active?.contact)) return;
+  const messenger = isMessenger(active.contact);
+  const unavailable = messenger ? !active.messengerReplyAvailable : state.connection === false;
   const draft = draftFor(active.contact.key);
   if (ui.draft.value !== draft.text) ui.draft.value = draft.text;
-  ui.draft.disabled = draft.sending;
-  ui.send.disabled = draft.sending || state.connection === false || !draft.text.trim();
+  ui.draft.maxLength = messenger ? 2000 : 4000;
+  ui.draft.disabled = draft.sending || (messenger && unavailable);
+  ui.send.disabled = draft.sending || unavailable || !draft.text.trim();
   ui.send.textContent = draft.sending ? "Enviando…" : "Enviar";
-  note(ui.sendStatus, draft.notice || (state.connection === false ? "O envio volta quando o WhatsApp estiver conectado." : ""), draft.tone);
+  const unavailableNote = messenger
+    ? active.loaded ? "A resposta fica disponível por 24 horas após a última mensagem, com a Página conectada." : ""
+    : "O envio volta quando o WhatsApp estiver conectado.";
+  note(ui.sendStatus, draft.notice || (unavailable ? unavailableNote : ""), draft.tone);
 }
 
 function openConversation(contact, focus = "title") {
@@ -345,12 +364,12 @@ function openConversation(contact, focus = "title") {
   ui.emptyThread.hidden = true;
   ui.selected.hidden = false;
   ui.title.textContent = titleFor(contact);
-  ui.detail.textContent = contact.phone ? "WhatsApp" : "Histórico em modo de consulta";
-  ui.composer.hidden = !contact.phone;
-  ui.readonly.hidden = Boolean(contact.phone);
+  ui.detail.textContent = isMessenger(contact) ? "Messenger" : contact.phone ? "WhatsApp" : "Histórico em modo de consulta";
+  ui.composer.hidden = !replyTarget(contact);
+  ui.readonly.hidden = replyTarget(contact);
   updateComposer();
   renderConversations();
-  if (focus === "draft" && contact.phone && !ui.draft.disabled) ui.draft.focus();
+  if (focus === "draft" && replyTarget(contact) && !ui.draft.disabled) ui.draft.focus();
   else ui.title.focus({ preventScroll: true });
   if (!state.active.loaded) void loadMessages();
 }
@@ -363,7 +382,7 @@ function renderMessages(thread, { more = false, first = false } = {}) {
   const fragment = document.createDocumentFragment();
   let lastDay;
   for (const message of messages) {
-    const timestamp = message.created_at || message.sent_at || message.received_at;
+    const timestamp = message.received_at || message.sent_at || message.created_at;
     const date = asDate(timestamp);
     const day = date?.toDateString();
     if (date && day !== lastDay) fragment.append(make("li", "conversation-message-day", longDate.format(date)));
@@ -406,6 +425,10 @@ async function loadMessages({ more = false, quiet = false } = {}) {
     const first = !thread.loaded;
     if (first || more) thread.cursor = data.nextBefore;
     thread.loaded = true;
+    if (isMessenger(thread.contact)) {
+      thread.messengerReplyAvailable = data.messengerReplyAvailable === true;
+      updateComposer();
+    }
     let changed = first;
     for (const message of data.messages) {
       const id = String(message.id);
@@ -459,8 +482,11 @@ function requestId() {
 }
 
 async function sendDraft() {
-  const contact = state.active?.contact;
-  if (!state.token || !contact?.phone || state.connection === false) return;
+  const thread = state.active;
+  const contact = thread?.contact;
+  const messenger = isMessenger(contact);
+  if (!state.token || !replyTarget(contact) ||
+      (messenger ? !thread.messengerReplyAvailable : state.connection === false)) return;
   const originalSession = state.session;
   const draft = draftFor(contact.key);
   const message = draft.text.trim();
@@ -472,8 +498,9 @@ async function sendDraft() {
   draft.tone = "";
   updateComposer();
   try {
-    const result = await request("/api/admin/messages/text", {
-      body: { phone: "+" + contact.phone, message, requestId: attempt.id },
+    const target = messenger ? { recipient: contact.key.slice(4, -10) } : { phone: "+" + contact.phone };
+    const result = await request(messenger ? "/api/admin/messages/messenger" : "/api/admin/messages/text", {
+      body: { ...target, message, requestId: attempt.id },
     });
     if (originalSession !== state.session) return;
     const status = result.status || result.message?.status;
@@ -552,7 +579,7 @@ ui.back.addEventListener("click", () => {
   (selected || ui.search).focus({ preventScroll: true });
 });
 ui.draft.addEventListener("input", () => {
-  if (!state.active?.contact.phone) return;
+  if (!replyTarget(state.active?.contact)) return;
   const draft = draftFor(state.active.contact.key);
   draft.text = ui.draft.value;
   if (draft.attempt?.message !== draft.text.trim()) draft.attempt = null;

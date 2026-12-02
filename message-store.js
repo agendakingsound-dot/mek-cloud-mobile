@@ -3,7 +3,7 @@ import crypto from "crypto";
 const DELIVERY_PROGRESS = ["PENDING", "SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"];
 const PHONE_PATTERN = "^[1-9][0-9]{9,14}$";
 const PHONE_JID_PATTERN = "^([1-9][0-9]{9,14})(?:_[0-9]+)?(?::[0-9]+)?@(s[.]whatsapp[.]net|c[.]us|hosted)$";
-const CONVERSATION_ROWS = `
+export const CONVERSATION_ROWS = `
   WITH identity AS (
     SELECT id, remote_jid, direction, content, message_type, status, created_at, sent_at, received_at,
            COALESCE(
@@ -48,8 +48,9 @@ export function generateRequestId() {
 }
 
 export class MessageStore {
-  constructor(pool) {
+  constructor(pool, { onInbound } = {}) {
     this.pool = pool;
+    this.onInbound = onInbound;
   }
 
   async reserveOutbound({ requestId, phone, remoteJid, content, messageId }) {
@@ -84,17 +85,18 @@ export class MessageStore {
     return { message: existing, duplicate: true };
   }
 
-  async markSent(requestId, whatsappMessageId, rawPayload = null) {
+  async markSent(requestId, whatsappMessageId, rawPayload = null, providerMessageId = null) {
     const result = await this.pool.query(
       `UPDATE mek_whatsapp_messages
        SET status = CASE WHEN status = 'PENDING' THEN 'SENT' ELSE status END,
+           whatsapp_message_id = COALESCE($4, whatsapp_message_id),
            raw_payload = COALESCE($3::jsonb, raw_payload),
            sent_at = COALESCE(sent_at, NOW()),
            updated_at = NOW()
        WHERE request_id = $1
          AND whatsapp_message_id = $2
        RETURNING *`,
-      [requestId, whatsappMessageId, rawPayload ? JSON.stringify(rawPayload) : null]
+      [requestId, whatsappMessageId, rawPayload ? JSON.stringify(rawPayload) : null, providerMessageId]
     );
     return result.rows[0] || null;
   }
@@ -118,11 +120,11 @@ export class MessageStore {
     return result.rows[0] || null;
   }
 
-  async recordInbound({ remoteJid, phone, whatsappMessageId, messageType, content, rawPayload }) {
+  async recordInbound({ remoteJid, phone, whatsappMessageId, messageType, content, rawPayload, occurredAt }) {
     const result = await this.pool.query(
       `INSERT INTO mek_whatsapp_messages
         (direction, remote_jid, phone, whatsapp_message_id, message_type, content, status, raw_payload, received_at, created_at, updated_at)
-       VALUES ('INBOUND', $1, $2, $3, $4, $5, 'RECEIVED', $6::jsonb, NOW(), NOW(), NOW())
+       VALUES ('INBOUND', $1, $2, $3, $4, $5, 'RECEIVED', $6::jsonb, COALESCE($7::timestamptz,NOW()), NOW(), NOW())
        ON CONFLICT (whatsapp_message_id) DO NOTHING
        RETURNING *`,
       [
@@ -132,9 +134,27 @@ export class MessageStore {
         messageType || "UNKNOWN",
         content || null,
         JSON.stringify(rawPayload || {}),
+        occurredAt || null,
       ]
     );
-    return result.rows[0] || null;
+    const record = result.rows[0] || null;
+    if (record && this.onInbound && phone && !rawPayload?.channel) {
+      try { await this.onInbound({ phone, whatsappMessageId, content, rawPayload, occurredAt: record.received_at }); }
+      catch (error) { console.error("[MESSAGING][INBOUND_HOOK]", error.code || error.name); }
+    }
+    return record;
+  }
+
+  async hasRecentMessengerInbound(remoteJid, pageId) {
+    const { rowCount } = await this.pool.query(
+      `SELECT 1 FROM mek_whatsapp_messages
+       WHERE remote_jid=$1 AND direction='INBOUND' AND raw_payload->>'pageId'=$2
+         AND received_at > now() - interval '24 hours'
+         AND received_at <= now() + interval '1 minute'
+       LIMIT 1`,
+      [remoteJid, pageId],
+    );
+    return rowCount === 1;
   }
 
   async updateDeliveryByWhatsAppId(whatsappMessageId, status) {

@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#082c29">
+  <title>Operação · MEK Cloud Mobile</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <link rel="stylesheet" href="/assets/operations.css">
+  <script src="/assets/operations.js" type="module"></script>
+</head>
+<body>
+  <a class="skip-link" href="#conteudo">Ir para o conteúdo</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/operacao" aria-label="MEK Cloud Mobile, operação">
+        <span class="brand-mark" aria-hidden="true">MEK</span>
+        <span class="brand-name">MEK Cloud Mobile</span>
+      </a>
+      <nav class="primary-nav" aria-label="Painéis">
+        <a href="/operacao" aria-current="page">Operação</a>
+        <a href="/conversas">Conversas</a>
+        <a href="/">Administração</a>
+      </nav>
+      <span class="topbar-end">Central de operações</span>
+    </div>
+  </header>
+
+  <main class="ops-main" id="conteudo">
+    <div class="ops-heading">
+      <div>
+        <h1>Operação</h1>
+        <p>Acompanhe o atendimento e gerencie os contatos, os disparos e as automações.</p>
+      </div>
+      <button id="ops-sign-out" class="button button-secondary" type="button" hidden>Sair do painel</button>
+    </div>
+
+    <section class="ops-card ops-gate" id="ops-gate" aria-labelledby="ops-gate-title">
+      <h2 id="ops-gate-title">Acesso administrativo</h2>
+      <p>Use o mesmo token dos painéis de Administração e Conversas.</p>
+      <form id="ops-login">
+        <div class="field">
+          <label for="ops-token">Token administrativo</label>
+          <input id="ops-token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+        </div>
+        <button id="ops-login-button" class="button button-primary" type="submit">Entrar</button>
+      </form>
+      <p id="ops-login-status" class="ops-note" role="status" hidden></p>
+    </section>
+
+    <div id="ops-workspace" hidden>
+      <nav class="ops-switcher" aria-label="Áreas da operação">
+        <a href="#visao-geral" aria-current="location">Visão geral</a>
+        <a href="#campanhas">Campanhas</a>
+        <a href="#leads">Leads</a>
+        <a href="#automacoes">Automações</a>
+      </nav>
+      <p id="ops-global-status" class="ops-note" role="status" hidden></p>
+
+      <section id="visao-geral" class="ops-section" aria-labelledby="overview-title">
+        <div class="ops-section-heading">
+          <div>
+            <h2 id="overview-title">Visão geral</h2>
+            <p>Indicadores de hoje, no horário de São Paulo.</p>
+          </div>
+          <button id="ops-refresh" class="button button-secondary" type="button">Atualizar</button>
+        </div>
+        <dl class="ops-metrics">
+          <div class="ops-card ops-metric"><dt>Conversas</dt><dd id="metric-conversations">—</dd></div>
+          <div class="ops-card ops-metric"><dt>Novos leads</dt><dd id="metric-leads">—</dd></div>
+          <div class="ops-card ops-metric"><dt>Orçamentos</dt><dd id="metric-quotes">—</dd></div>
+          <div class="ops-card ops-metric"><dt>Reservas</dt><dd id="metric-bookings">—</dd></div>
+        </dl>
+
+        <div class="ops-overview-grid">
+          <article class="ops-card">
+            <h3>Canais</h3>
+            <ul class="ops-status-list" id="ops-channel-list" aria-label="Estado das conexões"></ul>
+          </article>
+          <article class="ops-card">
+            <h3>Automações</h3>
+            <ul class="ops-status-list" id="ops-rule-overview"></ul>
+            <a class="ops-text-link" href="#automacoes">Configurar automações</a>
+          </article>
+        </div>
+      </section>
+
+      <section id="campanhas" class="ops-section" aria-labelledby="campaign-title" hidden>
+        <div class="ops-section-heading">
+          <div>
+            <h2 id="campaign-title">Campanhas</h2>
+            <p>Escolha um público autorizado e acompanhe cada mensagem na fila.</p>
+          </div>
+          <button id="ops-campaign-new" class="button button-primary" type="button">Nova campanha</button>
+        </div>
+        <div class="ops-split">
+          <article class="ops-card ops-index">
+            <h3>Campanhas salvas</h3>
+            <p id="ops-campaigns-status" class="ops-empty" role="status" hidden></p>
+            <ul id="ops-campaign-list" class="ops-campaign-list" aria-label="Campanhas"></ul>
+          </article>
+          <article class="ops-card">
+            <div id="ops-campaign-placeholder" class="ops-placeholder">
+              <h3>Fila de mensagens</h3>
+              <p>Selecione uma campanha para ver o público, a situação e os envios.</p>
+            </div>
+            <div id="ops-campaign-detail" hidden>
+              <div class="ops-detail-heading">
+                <div>
+                  <h3 id="ops-campaign-name"></h3>
+                  <p id="ops-campaign-meta"></p>
+                </div>
+                <span class="ops-badge" id="ops-campaign-state"></span>
+              </div>
+              <dl id="ops-campaign-counts" class="ops-queue-counts" hidden></dl>
+              <div class="ops-toolbar">
+                <button id="ops-campaign-start" class="button button-primary" type="button" hidden>Iniciar campanha</button>
+                <button id="ops-campaign-pause" class="button button-secondary" type="button" hidden>Pausar campanha</button>
+              </div>
+              <p class="ops-note" id="ops-campaign-action-status" role="status" hidden></p>
+              <h4 class="ops-queue-heading">Fila de mensagens</h4>
+              <p id="ops-queue-empty" class="ops-empty" role="status" hidden></p>
+              <div id="ops-queue-wrap" class="ops-table-wrap" hidden>
+                <table class="ops-table ops-queue">
+                  <thead><tr><th scope="col">Ordem</th><th scope="col">Contato</th><th scope="col">Situação</th></tr></thead>
+                  <tbody id="ops-queue-list"></tbody>
+                </table>
+              </div>
+              <button id="ops-queue-more" class="button button-secondary" type="button" hidden>Carregar mais</button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="leads" class="ops-section" aria-labelledby="leads-title" hidden>
+        <div class="ops-section-heading">
+          <div>
+            <h2 id="leads-title">Leads</h2>
+            <p>Acompanhe a etapa comercial de cada contato e registre a autorização para campanhas.</p>
+          </div>
+          <div class="ops-button-group">
+            <button id="ops-lead-import" class="button button-secondary" type="button">Importar lista</button>
+            <button id="ops-lead-new" class="button button-primary" type="button">Novo lead</button>
+          </div>
+        </div>
+        <article class="ops-card">
+          <div class="field ops-lead-search">
+            <label for="ops-lead-search">Buscar pelo nome ou telefone</label>
+            <input id="ops-lead-search" type="search" maxlength="100" autocomplete="off" placeholder="Nome ou número com DDD">
+          </div>
+          <p id="ops-lead-empty" class="ops-empty" role="status" hidden></p>
+          <div class="ops-table-wrap" id="ops-lead-wrap" hidden>
+            <table class="ops-table ops-leads">
+              <thead>
+                <tr><th scope="col">Contato</th><th scope="col">Etapa</th><th scope="col">Campanhas</th><th scope="col" aria-label="Ações"></th></tr>
+              </thead>
+              <tbody id="ops-lead-list"></tbody>
+            </table>
+          </div>
+          <button id="ops-lead-more" class="button button-secondary ops-more" type="button" hidden>Carregar mais leads</button>
+        </article>
+      </section>
+
+      <section id="automacoes" class="ops-section" aria-labelledby="rules-title" hidden>
+        <div class="ops-section-heading">
+          <div>
+            <h2 id="rules-title">Automações</h2>
+            <p>Configure o modelo, o idioma e o tempo de espera de cada regra.</p>
+          </div>
+        </div>
+        <p id="ops-rules-provider" class="ops-note" role="status" hidden></p>
+        <div id="ops-rule-editor" class="ops-rule-grid"></div>
+      </section>
+    </div>
+    <noscript><p>Ative o JavaScript para usar o painel de operações.</p></noscript>
+  </main>
+
+  <dialog class="ops-dialog" id="ops-campaign-dialog" aria-labelledby="ops-campaign-dialog-title">
+    <form id="ops-campaign-form">
+      <h2 id="ops-campaign-dialog-title">Nova campanha</h2>
+      <p class="ops-dialog-intro">O cadastro cria um rascunho. O disparo começa quando você iniciar a campanha.</p>
+      <div class="field">
+        <label for="ops-campaign-form-name">Nome da campanha</label>
+        <input id="ops-campaign-form-name" type="text" required maxlength="100" placeholder="Agenda de Setembro">
+      </div>
+      <div class="field">
+        <label for="ops-campaign-form-audience">Público</label>
+        <select id="ops-campaign-form-audience" aria-describedby="ops-campaign-audience-help">
+          <option value="PAST_CUSTOMERS">Clientes anteriores</option>
+          <option value="OPTED_IN">Todos os contatos com autorização</option>
+        </select>
+        <p class="form-help" id="ops-campaign-audience-help">A fila inclui contatos com autorização para receber campanhas.</p>
+      </div>
+      <div class="ops-form-pair">
+        <div class="field">
+          <label for="ops-campaign-form-template">Modelo aprovado</label>
+          <input id="ops-campaign-form-template" type="text" required maxlength="128" pattern="[a-z0-9_]+" autocapitalize="none" spellcheck="false" placeholder="agenda_setembro">
+        </div>
+        <div class="field">
+          <label for="ops-campaign-form-language">Idioma do modelo</label>
+          <input id="ops-campaign-form-language" type="text" required maxlength="12" value="pt_BR" autocapitalize="none" spellcheck="false">
+        </div>
+      </div>
+      <p id="ops-campaign-form-status" class="ops-note" role="status" hidden></p>
+      <div class="ops-dialog-actions">
+        <button class="button button-secondary" type="button" data-close-dialog="ops-campaign-dialog">Cancelar</button>
+        <button id="ops-campaign-save" class="button button-primary" type="submit">Salvar rascunho</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="ops-dialog" id="ops-lead-dialog" aria-labelledby="ops-lead-dialog-title">
+    <form id="ops-lead-form">
+      <h2 id="ops-lead-dialog-title">Novo lead</h2>
+      <div class="field">
+        <label for="ops-lead-phone">Telefone do WhatsApp</label>
+        <input id="ops-lead-phone" type="tel" inputmode="tel" autocomplete="off" maxlength="30" placeholder="(21) 99999-9999" required>
+      </div>
+      <div class="field">
+        <label for="ops-lead-name">Nome</label>
+        <input id="ops-lead-name" type="text" maxlength="120" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="ops-lead-stage">Etapa comercial</label>
+        <select id="ops-lead-stage">
+          <option value="NEW">Novo lead</option>
+          <option value="QUOTE">Orçamento</option>
+          <option value="BOOKED">Reserva</option>
+          <option value="COMPLETED">Concluído</option>
+          <option value="LOST">Perdido</option>
+        </select>
+        <p class="form-help">Uma mudança de etapa pode acionar regras ativas.</p>
+      </div>
+      <label class="ops-check">
+        <input id="ops-lead-consent" type="checkbox">
+        <span>O contato autorizou receber campanhas neste WhatsApp.</span>
+      </label>
+      <div class="field" id="ops-consent-source-field" hidden>
+        <label for="ops-consent-source">Origem da autorização</label>
+        <input id="ops-consent-source" type="text" maxlength="160" placeholder="Exemplo: formulário de cadastro">
+      </div>
+      <p id="ops-lead-form-status" class="ops-note" role="status" hidden></p>
+      <div class="ops-dialog-actions">
+        <button class="button button-secondary" type="button" data-close-dialog="ops-lead-dialog">Cancelar</button>
+        <button id="ops-lead-save" class="button button-primary" type="submit">Salvar lead</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="ops-dialog" id="ops-import-dialog" aria-labelledby="ops-import-title">
+    <form id="ops-import-form">
+      <h2 id="ops-import-title">Importar lista</h2>
+      <div class="field">
+        <label for="ops-import-text">Telefones e nomes</label>
+        <textarea id="ops-import-text" rows="6" required maxlength="160000" placeholder="(21) 99999-9999;Nome do contato"></textarea>
+        <p class="form-help">Cole um contato por linha. Separe o telefone e o nome com ponto e vírgula ou vírgula. O nome é opcional.</p>
+      </div>
+      <div class="field">
+        <label for="ops-import-stage">Etapa dos contatos</label>
+        <select id="ops-import-stage">
+          <option value="NEW">Novo lead</option>
+          <option value="QUOTE">Orçamento</option>
+          <option value="BOOKED">Reserva</option>
+          <option value="COMPLETED">Cliente anterior</option>
+          <option value="LOST">Perdido</option>
+        </select>
+      </div>
+      <label class="ops-check">
+        <input id="ops-import-consent" type="checkbox">
+        <span>Todos os contatos desta lista autorizaram receber campanhas.</span>
+      </label>
+      <div class="field" id="ops-import-source-field" hidden>
+        <label for="ops-import-source">Origem da autorização</label>
+        <input id="ops-import-source" type="text" maxlength="160">
+      </div>
+      <p id="ops-import-status" class="ops-note" role="status" hidden></p>
+      <div class="ops-dialog-actions">
+        <button class="button button-secondary" type="button" data-close-dialog="ops-import-dialog">Cancelar</button>
+        <button id="ops-import-submit" class="button button-primary" type="submit">Importar contatos</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="ops-dialog" id="ops-confirm" aria-labelledby="ops-confirm-title" aria-describedby="ops-confirm-note">
+    <form method="dialog">
+      <h2 id="ops-confirm-title"></h2>
+      <p id="ops-confirm-note" class="ops-dialog-intro"></p>
+      <div class="ops-dialog-actions">
+        <button class="button button-secondary" type="submit" value="cancel" autofocus>Cancelar</button>
+        <button id="ops-confirm-yes" class="button button-primary" type="submit" value="confirm">Confirmar</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,4 +1,4 @@
-# Android On · MEK Cloud Mobile v0.4.0-alpha.4
+# Android On · MEK Cloud Mobile v0.4.0-alpha.5
 
 Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e API própria para integração com o MEK ERP.
 
@@ -11,6 +11,7 @@ Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e A
 - `requestId` para idempotência e proteção contra duplicidade.
 - Histórico de mensagens de entrada e saída no PostgreSQL.
 - Painel de administração e caixa de conversas com busca, histórico e respostas.
+- Painel de operações com indicadores diários, leads, campanhas, fila persistente e automações.
 - Registro de status: PENDING, SENT, SERVER_ACK, DELIVERED, READ, PLAYED e ERROR quando disponíveis.
 - Base pronta para o MEK AI Core na v0.4.0.
 
@@ -37,9 +38,29 @@ Execute `npm run check` para validar a sintaxe e rodar os testes. Defina `MEK_TE
 ## Painéis
 
 - **Administração** em `/`. Acompanhe o serviço, o banco e a conta do WhatsApp. O `ADMIN_TOKEN` libera o pareamento e os controles da sessão.
-- **Conversas** em `/conversas`. Use a mesma sessão administrativa para buscar pelo número ou pelo texto, acompanhar o histórico e responder a contatos com número identificado. Conversas armazenadas sem um número identificado aparecem para consulta.
+- **Conversas** em `/conversas`. Use a mesma sessão administrativa para consultar o histórico e responder pelo WhatsApp ou pelo Messenger. A janela do Messenger é de até 24 horas após a última mensagem recebida pela Página.
+- **Operação** em `/operacao`. A visão geral mostra as conversas, os novos leads, os orçamentos e as reservas registrados no dia, no horário de Brasília. Orçamentos e reservas são registrados quando o lead entra na respectiva etapa.
 
 A caixa de conversas mostra os registros do MEK Cloud Mobile no PostgreSQL. O histórico que existe apenas no aplicativo do WhatsApp fica no celular.
+
+## Campanhas, leads e automações
+
+1. Em **Leads**, cadastre os contatos ou importe uma lista no formato `telefone;nome`, uma linha por contato. Use **Atendimento concluído** para os clientes anteriores. Registre a origem da autorização de quem aceitou receber campanhas. Na importação de contatos existentes, a etapa é preservada e a opção sem autorização mantém o registro anterior.
+2. Em **Campanhas**, crie um rascunho como **Agenda de Setembro**, selecione **Clientes anteriores** e informe o nome e idioma de um modelo de Marketing aprovado pela Meta. O público elegível é calculado com base nos contatos cadastrados e autorizados.
+3. Revise o total e confirme o início. O sistema cria uma fila persistente com um registro por contato. Os envios ainda pendentes podem ser pausados e retomados. Os recibos mostram a aceitação, o envio, a entrega ou a leitura, conforme a Meta confirma cada evento. Tentativas sem retorno ficam como **Sem confirmação** e não são repetidas automaticamente.
+4. Em **Automações**, defina o modelo e o prazo de cada regra antes de ativá-la. **Atendimento 24h** reage a uma mensagem recebida e expira 24 horas após o contato. **Follow-up** parte da etapa de orçamento. **Remarketing** e **Pós-venda** partem da conclusão do atendimento. Os três fluxos proativos exigem autorização registrada. O remarketing usa um modelo de Marketing e as demais regras usam modelos de Utilidade.
+
+### Conectar os canais da Meta
+
+Configure no ambiente de execução da Northflank as variáveis que correspondem aos canais que serão usados. A sessão WhatsApp do painel de administração atende às mensagens individuais. As campanhas e as automações enviam pela API oficial do WhatsApp Business Platform.
+
+| Canal | Configuração |
+| --- | --- |
+| Aplicativo Meta e webhook | `META_GRAPH_VERSION`, `META_APP_SECRET` e `META_WEBHOOK_VERIFY_TOKEN` |
+| WhatsApp Business Platform | `META_WHATSAPP_BUSINESS_ACCOUNT_ID`, `META_WHATSAPP_PHONE_NUMBER_ID` e `META_WHATSAPP_ACCESS_TOKEN`, com permissões `whatsapp_business_management` e `whatsapp_business_messaging` |
+| Página do Facebook e Messenger | `META_PAGE_ID` e `META_PAGE_ACCESS_TOKEN`, com permissão `pages_messaging` |
+
+No aplicativo da Meta, use `/webhooks/meta` no domínio HTTPS do MEK Cloud Mobile e o mesmo valor de `META_WEBHOOK_VERIFY_TOKEN`. Assine o campo `messages` da conta do WhatsApp Business e/ou da Página do Facebook. O painel registra quando recebe um evento com assinatura válida do destino configurado. Para a primeira campanha, use um modelo aprovado de texto estático, sem variáveis ou mídia. [Modelos da Meta](https://developers.facebook.com/docs/graph-api/reference/whats-app-business-account/message_templates/) · [Webhooks de Páginas da Meta](https://developers.facebook.com/docs/graph-api/webhooks/getting-started/webhooks-for-pages/) · [Política do WhatsApp Business](https://business.whatsapp.com/policy)
 
 ## API v1
 

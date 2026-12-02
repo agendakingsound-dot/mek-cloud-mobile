@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import test from "node:test";
@@ -101,6 +101,10 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       MEK_DRY_RUN: "1",
       WHATSAPP_PHONE_NUMBER: "",
       WHATSAPP_SESSION_ID: schema,
+      META_APP_SECRET: "panels-webhook-signature-fixture",
+      META_WEBHOOK_VERIFY_TOKEN: "panels-webhook-token-fixture",
+      META_WHATSAPP_PHONE_NUMBER_ID: "",
+      META_PAGE_ID: "",
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
@@ -135,7 +139,7 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       [jid, phone, text, sentAt],
     );
 
-    for (const [path, asset] of [["/", "admin.js"], ["/conversas", "conversations.js"]]) {
+    for (const [path, asset] of [["/", "admin.js"], ["/conversas", "conversations.js"], ["/operacao", "operations.js"]]) {
       const page = await request(path);
       assert.equal(page.status, 200, path);
       assert.match(page.headers.get("content-type"), /text\/html/);
@@ -211,6 +215,72 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
     });
     assert.equal(dryRunSend.status, 409);
     assert.deepEqual(await dryRunSend.json(), { error: "MEK_DRY_RUN_BLOCKED" });
+
+    await t.test("operação exige token administrativo e valida o fluxo sem enviar mensagens", async () => {
+      for (const path of ["/operations", "/campaigns", "/leads"]) {
+        const denied = await request("/api/admin" + path, { headers: apiHeaders });
+        assert.equal(denied.status, 401, path);
+      }
+      const api = async (path, method = "GET", data) => {
+        const response = await request("/api/admin" + path, {
+          method,
+          headers: { ...adminHeaders, "Content-Type": "application/json" },
+          body: data === undefined ? undefined : JSON.stringify(data),
+        });
+        return [response.status, await response.json()];
+      };
+      const [summaryStatus, summary] = await api("/operations");
+      assert.equal(summaryStatus, 200);
+      assert.equal(summary.channels.whatsappBusiness.status, "SETUP_REQUIRED");
+      assert.equal(summary.rules.length, 4);
+      assert.ok(summary.rules.every(rule => !rule.enabled));
+
+      const [created, { campaign }] = await api("/campaigns", "POST", {
+        name: "Agenda de teste", audience: "PAST_CUSTOMERS", templateName: "agenda_setembro", language: "pt_BR",
+      });
+      assert.equal(created, 201);
+      const path = "/campaigns/" + campaign.id;
+      const [detailsStatus, empty] = await api(path);
+      assert.equal(detailsStatus, 200);
+      assert.equal(empty.eligibleContacts, 0);
+      assert.deepEqual(empty.jobs, []);
+
+      const [importStatus, imported] = await api("/leads/import", "POST", {
+        contacts: [{ phone: "+12025550110", name: "Contato fictício" }],
+        stage: "COMPLETED", marketingOptIn: true, consentSource: "Formulário fictício",
+      });
+      assert.equal(importStatus, 201);
+      assert.equal(imported.imported, 1);
+      const [, eligible] = await api(path);
+      assert.equal(eligible.eligibleContacts, 1);
+      const [startStatus, refused] = await api(path + "/start", "POST", { expectedAudienceCount: 1 });
+      assert.equal(startStatus, 409);
+      assert.equal(refused.error, "MEK_DRY_RUN_BLOCKED");
+      const [, stillDraft] = await api(path);
+      assert.equal(stillDraft.campaign.status, "DRAFT");
+      assert.deepEqual(stillDraft.jobs, []);
+
+      const [saved, { rule }] = await api("/automations/FOLLOW_UP", "PUT", {
+        enabled: false, templateName: "retorno_orcamento", language: "pt_BR", delayMinutes: 60,
+      });
+      assert.equal(saved, 200);
+      assert.equal(rule.delayMinutes, 60);
+      const [enabled] = await api("/automations/FOLLOW_UP", "PUT", { ...rule, enabled: true });
+      assert.equal(enabled, 409);
+    });
+
+    await t.test("webhook da Meta verifica o desafio e a assinatura do corpo", async () => {
+      const verified = await request("/webhooks/meta?hub.mode=subscribe&hub.verify_token=panels-webhook-token-fixture&hub.challenge=123456");
+      assert.equal(verified.status, 200);
+      assert.equal(await verified.text(), "123456");
+      const forgedChallenge = await request("/webhooks/meta?hub.mode=subscribe&hub.verify_token=incorreto&hub.challenge=123456");
+      assert.equal(forgedChallenge.status, 403);
+      const body = '{ "object": "page", "entry": [] }';
+      const signature = createHmac("sha256", "panels-webhook-signature-fixture").update(body).digest("hex");
+      const headers = { "Content-Type": "application/json", "X-Hub-Signature-256": `sha256=${signature}` };
+      assert.equal((await request("/webhooks/meta", { method: "POST", headers, body })).status, 200);
+      assert.equal((await request("/webhooks/meta", { method: "POST", headers, body: body.trimEnd() + " " })).status, 403);
+    });
   } catch (error) {
     if (childLogs) t.diagnostic(childLogs);
     throw error;
