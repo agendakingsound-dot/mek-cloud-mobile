@@ -74,9 +74,6 @@ export async function ensureMessagingAccountsSchema(pool) {
         ON mek_whatsapp_messages(account_id,request_id);
       CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_provider_id
         ON mek_whatsapp_messages(account_id,whatsapp_message_id);
-      ALTER TABLE mek_whatsapp_messages
-        DROP CONSTRAINT IF EXISTS mek_whatsapp_messages_request_id_key,
-        DROP CONSTRAINT IF EXISTS mek_whatsapp_messages_whatsapp_message_id_key;
       DO $$ BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='mek_whatsapp_messages'::regclass AND conname='mek_messages_account_customer') THEN
           ALTER TABLE mek_whatsapp_messages
@@ -99,17 +96,28 @@ export async function ensureMessagingAccountsSchema(pool) {
         AND remote_jid ~ '@(s[.]whatsapp[.]net|c[.]us|hosted|lid|hosted[.]lid|messenger|g[.]us)$'
       ORDER BY id LIMIT 250`, [cursor]);
     if (!rows.length) break;
+    const groups = new Map();
+    for (const row of rows) {
+      const input = {
+        phone: row.phone,
+        alternateJid: row.raw_payload?.key?.remoteJidAlt,
+        name: row.raw_payload?.pushName,
+      };
+      const key = JSON.stringify([row.remote_jid, input.phone, input.alternateJid, input.name]);
+      if (!groups.has(key)) groups.set(key, { remoteJid: row.remote_jid, input, ids: [] });
+      groups.get(key).ids.push(row.id);
+    }
     await identity.transaction(async client => {
-      for (const row of rows) {
-        await store.linkMessageIdentityWithClient(client, row.id, row.remote_jid, {
-          phone: row.phone,
-          alternateJid: row.raw_payload?.key?.remoteJidAlt,
-          name: row.raw_payload?.pushName,
-        });
+      for (const {remoteJid,input,ids} of groups.values()) {
+        await store.linkMessageIdentityWithClient(client, ids, remoteJid, input);
       }
     });
     cursor = rows.at(-1).id;
   }
+  // Keep legacy writers compatible while the historical rows are being linked.
+  await pool.query(`ALTER TABLE mek_whatsapp_messages
+    DROP CONSTRAINT IF EXISTS mek_whatsapp_messages_request_id_key,
+    DROP CONSTRAINT IF EXISTS mek_whatsapp_messages_whatsapp_message_id_key`);
 }
 
 export function normalizePhone(value) {
@@ -185,10 +193,11 @@ export class MessageStore {
   async linkMessageIdentityWithClient(client, id, remoteJid, input) {
     const identity = await this.identity.resolve({ ...input, remoteJid }, client);
     if (!identity.chatId) return null;
+    const batch = Array.isArray(id);
     const {rows: [row]} = await client.query(`
       UPDATE mek_whatsapp_messages SET customer_id=$3,chat_id=$4,lid=COALESCE($5,lid),phone=COALESCE($6,phone)
-      WHERE account_id=$1 AND id=$2 RETURNING *`,
-    [this.accountId, id, identity.customerId, identity.chatId, identity.lid, identity.phone]);
+      WHERE account_id=$1 AND id=ANY($2::bigint[]) ${batch ? "" : "RETURNING *"}`,
+    [this.accountId, batch ? id : [id], identity.customerId, identity.chatId, identity.lid, identity.phone]);
     return row || null;
   }
 

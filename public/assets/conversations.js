@@ -70,6 +70,7 @@ const messageTypeLabels = {
 const messageStatusLabels = {
   PENDING: "Em processamento",
   UNCERTAIN: "Envio sem confirmação",
+  SEND_UNCONFIRMED: "Envio sem confirmação",
   SUBMITTED: "Aceita para envio",
   SENT: "Enviada",
   SERVER_ACK: "Confirmada pelo WhatsApp",
@@ -642,7 +643,7 @@ async function sendDraft() {
       const code = result.error || result.message?.error_code;
       draft.notice = sendErrors[code] || "O histórico registra uma falha neste envio.";
       draft.tone = "error";
-    } else if (["PENDING", "UNCERTAIN"].includes(status)) {
+    } else if (["PENDING", "UNCERTAIN", "SEND_UNCONFIRMED"].includes(status)) {
       draft.notice = status === "PENDING" ? "Envio em processamento. Confira o histórico desta conversa."
         : "Envio sem confirmação. Confira o histórico desta conversa.";
     } else {

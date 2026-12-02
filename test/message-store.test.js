@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import pg from "pg";
 import { ensureSchema } from "../db.js";
-import { MessageStore } from "../message-store.js";
+import { ensureMessagingAccountsSchema, MessageStore } from "../message-store.js";
 
 const { Pool } = pg;
 const databaseUrl = process.env.MEK_TEST_DATABASE_URL;
@@ -280,5 +280,17 @@ test("reservas e entregas mantêm o histórico consistente no PostgreSQL", {
     assert.equal(unconfirmed.error_code, "SENT_BUT_PERSISTENCE_UNCONFIRMED");
     assert.equal((await store.markSent(accepted.requestId, accepted.messageId)).status, "SENT");
     assert.equal((await store.getByRequestId(accepted.requestId)).error_code, null);
+  });
+
+  await t.test("migração vincula mensagens legadas em lotes sem alterar o conteúdo", async () => {
+    const jid = "12025550188@s.whatsapp.net";
+    await pool.query(`INSERT INTO mek_whatsapp_messages(direction,remote_jid,whatsapp_message_id,content,status)
+      SELECT 'INBOUND',$1,'legacy-batch-' || n,'Registro ' || n,'RECEIVED'
+      FROM generate_series(1,275) AS n`, [jid]);
+    await ensureMessagingAccountsSchema(pool);
+    const {rows: [result]} = await pool.query(`SELECT count(*)::int total, count(DISTINCT customer_id)::int customers,
+      count(DISTINCT chat_id)::int chats, count(DISTINCT content)::int contents FROM mek_whatsapp_messages
+      WHERE account_id='primary' AND remote_jid=$1`, [jid]);
+    assert.deepEqual(result, { total: 275, customers: 1, chats: 1, contents: 275 });
   });
 });
