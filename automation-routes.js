@@ -1,4 +1,5 @@
 import express from "express";
+import { createHash } from "node:crypto";
 import { AutomationError, EVENT_TYPES, eligible, normalizeERPEvent, normalizeRule, scheduledEvent, scope } from "./automation-model.js";
 
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
@@ -13,6 +14,10 @@ function ruleId(value) {
 function found(rule) {
   if (!rule) throw new AutomationError("RULE_NOT_FOUND", "Automação não encontrada.", 404);
   return rule;
+}
+
+function quoteHash(parts) {
+  return createHash("sha256").update(parts.join("|")).digest("hex");
 }
 
 export function automationRoutes({ requireAdmin, requireApi, selectAccount, registry, ready, limitEvents }) {
@@ -86,7 +91,24 @@ export function automationRoutes({ requireAdmin, requireApi, selectAccount, regi
       throw new AutomationError("INVALID_EVENT_ACCOUNT", "Informe a conta explicitamente no evento ERP.");
     }
     const event = normalizeERPEvent(req.body);
-    const { automationStore } = await registry.get(accountId);
+    const { automationStore, messageStore } = await registry.get(accountId);
+    if (event.type === "QUOTE_SENT") {
+      const key = event.quoteId || "contract:" + event.contractId;
+      if (event.id !== "mek-erp-" + quoteHash([accountId, event.type, key])) {
+        throw new AutomationError("INVALID_QUOTE_EVENT_ID", "O identificador do orçamento não corresponde à conta.");
+      }
+      if (event.source === "MEK_CLOUD_WHATSAPP" && !await automationStore.getEvent(event.id)) {
+        const proof = event.metadata.quote;
+        const requestId = "mek-quote-" + quoteHash([accountId, key]);
+        const sent = proof?.request_id === requestId ? await messageStore.getByRequestId(requestId) : null;
+        if (!sent || sent.account_id !== accountId || sent.direction !== "OUTBOUND" ||
+            !sent.whatsapp_message_id || sent.whatsapp_message_id !== proof.message_id ||
+            sent.phone !== String(event.metadata.customer?.phone || "").replace(/^\+/, "") ||
+            !["SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"].includes(sent.status)) {
+          throw new AutomationError("QUOTE_NOT_SENT", "O MEK Cloud ainda não confirmou a mensagem desta conta.", 409);
+        }
+      }
+    }
     const result = await automationStore.ingestEvent(event);
     if (result.conflict) throw new AutomationError("EVENT_ID_CONFLICT", "O evento já existe com dados diferentes.", 409);
     res.status(result.duplicate ? 200 : 202).json({ ok: true, event_id: event.id, duplicate: result.duplicate });

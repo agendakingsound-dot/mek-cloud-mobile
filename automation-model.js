@@ -238,8 +238,18 @@ export function normalizeERPEvent(body) {
   const metadata = body.metadata ?? {};
   if (!object(metadata) || JSON.stringify(metadata).length > 24000 || (metadata.customer != null && !object(metadata.customer))) invalid("metadados");
   if (!Number.isFinite(timeValue(timestamp))) invalid("data do evento");
+  const customerId = reference(body.customer_id, "cliente");
+  const contractId = reference(body.contract_id, "contrato");
+  const quote = ["QUOTE_CREATED", "QUOTE_SENT"].includes(body.event_type);
+  const quoteId = quote ? reference(body.quote_id ?? metadata.quote?.id, "orçamento") : null;
+  const source = quote ? reference(body.source, "origem") : null;
+  if (body.event_type === "QUOTE_SENT" && (!customerId || !(quoteId || contractId) ||
+      !["MEK_CLOUD_WHATSAPP", "ERP_MANUAL_CONFIRMED"].includes(source) ||
+      (source === "ERP_MANUAL_CONFIRMED" && metadata.quote?.operator_confirmed !== true))) {
+    throw new AutomationError("QUOTE_CONFIRMATION_REQUIRED", "Informe a referência, o cliente e a confirmação do orçamento.");
+  }
   return { id, type: body.event_type, timestamp: new Date(timeValue(timestamp)).toISOString(),
-    customerId: reference(body.customer_id, "cliente"), contractId: reference(body.contract_id, "contrato"),
+    customerId, contractId, ...(quoteId ? { quoteId } : {}), ...(source ? { source } : {}),
     reservationId: reference(body.reservation_id, "reserva"), serviceId: reference(body.service_id, "serviço"),
     eventDate: date(body.event_date, "data agendada"), metadata,
   };
