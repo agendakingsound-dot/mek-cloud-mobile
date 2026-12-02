@@ -1,4 +1,5 @@
 import { accountHeaders, renderAccountSelect, selectAccount, selectedAccountId } from "./account-selection.js";
+import { automationPanel } from "./automation-engine.js";
 
 const element = id => document.getElementById(id);
 const tokenKey = "mekAdminToken";
@@ -213,6 +214,7 @@ function resetWorkspace() {
   leadCursor = null;
   clearTimeout(searchTimer);
   closeDialogs();
+  automation.reset();
   element("ops-lead-search").value = "";
   element("ops-lead-wrap").hidden = true;
   element("ops-lead-more").hidden = true;
@@ -290,7 +292,10 @@ function showSection() {
   activeSection = next;
   note(element("ops-global-status"));
   if (next === "visao-geral") void loadOverview();
-  if (next === "automacoes") void loadOverview({ edit: true });
+  if (next === "automacoes") {
+    void loadOverview({ edit: true });
+    void automation.load();
+  }
   if (next === "campanhas") void loadCampaigns();
   if (next === "leads") void loadLeads();
 }
@@ -869,6 +874,8 @@ element("ops-login").addEventListener("submit", event => {
   const token = element("ops-token").value.trim();
   if (token) void login(token);
 });
+const automation = automationPanel({ api, confirmAction,
+  accountName: () => accounts.find(item => item.id === selectedAccountId())?.name || "Conta selecionada" });
 element("ops-sign-out").addEventListener("click", () => signOut());
 element("ops-account").addEventListener("change", () => {
   if (!accessToken) return;

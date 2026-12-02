@@ -5,6 +5,8 @@ import { MetaChannels } from "./meta-channels.js";
 import { startOperationsWorker } from "./operations-routes.js";
 import { OperationsStore } from "./operations-store.js";
 import { WhatsAppManager } from "./whatsapp.js";
+import { AutomationStore } from "./automation-store.js";
+import { startAutomationWorker } from "./automation-worker.js";
 
 export class AccountRegistry {
   constructor(pool, { dryRun, ready, onInbound, managerFactory } = {}) {
@@ -51,13 +53,14 @@ export class AccountRegistry {
       const messageStore = new MessageStore(this.pool, {
         accountId, onInbound: event => this.onInbound?.(accountId, event),
       });
-      const operationsStore = new OperationsStore(this.pool, { accountId, crm: messageStore.identity });
+      const automationStore = new AutomationStore(this.pool, accountId);
+      const operationsStore = new OperationsStore(this.pool, { accountId, crm: messageStore.identity, automationStore });
       const manager = this.managerFactory(this.pool, new PostgresAuthStore(this.pool, row.sessionId), messageStore,
         { pairingPhone: row.phone });
       manager.accountLockKey = row.lockKey;
       if (this.dryRun) manager.status = "DRY_RUN";
       context = {
-        ...row, messageStore, operationsStore, manager, metaEnv, meta: new MetaChannels({ env: metaEnv }),
+        ...row, messageStore, operationsStore, automationStore, manager, metaEnv, meta: new MetaChannels({ env: metaEnv }),
         initialized: Boolean(this.dryRun), initialization: null, pairingInProgress: false, retiring: false,
         whatsappStatus: () => ({
           ...manager.getPublicStatus(), ...(this.dryRun ? { dryRun: true, socketBlocked: true } : {}),
@@ -74,6 +77,7 @@ export class AccountRegistry {
         store: operationsStore, ready: () => !context.retiring && this.ready(),
         meta: context.meta, dryRun: this.dryRun,
       });
+      context.automationWorker = startAutomationWorker(context, { ready: this.ready, dryRun: this.dryRun });
     }
     if (!context.initialized && !context.initialization && !context.retiring) {
       context.initialization = Promise.resolve().then(async () => {
@@ -93,6 +97,7 @@ export class AccountRegistry {
   async retire(context) {
     context.retiring = true;
     clearInterval(context.worker);
+    clearInterval(context.automationWorker);
     if (context.manager.retireConnection) await context.manager.retireConnection();
     await context.initialization;
     if (this.entries.get(context.id) === context) this.entries.delete(context.id);

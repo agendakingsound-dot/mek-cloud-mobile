@@ -490,6 +490,7 @@ export class WhatsAppManager {
               },
               pushName: message.pushName || null,
               messageTimestamp: message.messageTimestamp || null,
+              sessionId: this.authStore.sessionId,
             },
           });
         } catch (error) {

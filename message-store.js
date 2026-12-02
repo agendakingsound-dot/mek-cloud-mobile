@@ -278,8 +278,9 @@ export class MessageStore {
     });
     const remote = parseIdentity(remoteJid);
     const phoneKnown = remote?.kind === "PN" || (remote?.kind === "LID" && remote.value !== record?.phone);
-    if (phoneKnown && record?.phone && this.onInbound && !rawPayload?.channel) {
-      try { await this.onInbound({ phone: record.phone, whatsappMessageId, content, rawPayload, occurredAt: record.received_at }); }
+    if (remote && ["PN", "LID"].includes(remote.kind) && record && this.onInbound && !rawPayload?.channel) {
+      try { await this.onInbound({ phone: phoneKnown ? record.phone : null, whatsappMessageId, content,
+        rawPayload, occurredAt: record.received_at, message: record }); }
       catch (error) { console.error("[MESSAGING][INBOUND_HOOK]", error.code || error.name); }
     }
     return record;

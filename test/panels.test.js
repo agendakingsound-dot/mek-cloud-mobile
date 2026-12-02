@@ -285,6 +285,34 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       assert.equal((await request("/webhooks/meta", { method: "POST", headers, body: body.trimEnd() + " " })).status, 403);
     });
 
+    await t.test("API ERP e construtor de regras separam token, conta e evento duplicado", async () => {
+      const event = { event_id: "fixture-registration-1", event_type: "REGISTRATION_COMPLETED", account_id: "primary",
+        customer_id: "fixture-18", timestamp: new Date().toISOString(), metadata: { customer: { name: "Cadastro fictício" } } };
+      const json = { "Content-Type": "application/json" };
+      const eventPath = "/api/v1/erp/events";
+      const send = (body, headers = apiHeaders) => request(eventPath,
+        { method: "POST", headers: { ...headers, ...json }, body: JSON.stringify(body) });
+      assert.equal((await send(event, adminHeaders)).status, 401);
+      assert.equal((await send(event, { ...apiHeaders, "X-MEK-Account": "wrong" })).status, 400);
+      assert.equal((await send(event)).status, 202);
+      const duplicate = await send(event);
+      assert.equal(duplicate.status, 200);
+      assert.equal((await duplicate.json()).duplicate, true);
+      assert.equal((await send({ ...event, customer_id: "different" })).status, 409);
+
+      const config = { name: "Cadastro pronto", trigger: { type: "EVENT", eventType: "REGISTRATION_COMPLETED" },
+        actions: [{ type: "SEND_WHATSAPP", provider: "BAILEYS", message: "Olá, {{nome}}!" }] };
+      const base = "/api/admin/automation-engine";
+      const saved = await request(base + "/rules", {
+        method: "POST", headers: { ...adminHeaders, ...json }, body: JSON.stringify(config),
+      });
+      assert.equal(saved.status, 201);
+      const { rule } = await saved.json();
+      assert.equal(rule.actions[0].templateId, null);
+      assert.equal(rule.enabled, false);
+      assert.equal((await request(base + "/rules/" + rule.id, { method: "DELETE", headers: adminHeaders })).status, 200);
+    });
+
     await t.test("segunda conta, etiquetas, IA e troca de número preservam o CRM isolado", async () => {
       const denied = await request("/api/admin/accounts", { headers: apiHeaders });
       assert.equal(denied.status, 401);

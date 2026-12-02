@@ -206,6 +206,24 @@ select {
 .ops-note[data-tone="warn"] { color: #745018; background: #fff5dd; }
 #ops-global-status, #ops-rules-provider { margin: 0 0 14px; }
 .ops-dialog form > .ops-note, .ops-rule-card form > .ops-note { margin: 0; }
+
+.ops-automation-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ops-automation-actions[hidden] { display: none; }
+.ops-automation-dialog { width: min(680px, calc(100% - 28px)); }
+.ops-automation-fields { display: grid; gap: 12px; min-width: 0; }
+.ops-automation-group, .ops-automation-row {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--panel-line, #d9e4e1);
+  border-radius: 12px;
+}
+.ops-automation-group legend { padding-inline: 5px; font-weight: 650; }
+.ops-automation-group > div,
+.ops-automation-group > label { margin-block: 8px; }
+.ops-automation-presets { margin-top: 18px; }
+.ops-automation-presets summary { cursor: pointer; margin-bottom: 10px; font-weight: 650; }
+.ops-automation-row p { overflow-wrap: anywhere; }
 .ops-visually-hidden {
   position: absolute;
   inline-size: 1px;

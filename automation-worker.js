@@ -1,0 +1,272 @@
+import { generateMessageIDV2 } from "@whiskeysockets/baileys";
+import { isDeepStrictEqual } from "node:util";
+import { normalizePairingPhone } from "./whatsapp.js";
+import { AutomationError, eligible, inPeriod, nextAllowed, planEvent, renderMessage, scheduledEvent, scope, timeValue } from "./automation-model.js";
+
+const delay = (milliseconds, code) => ({ status: "PENDING", retryAt: new Date(Date.now() + milliseconds), error: code, deferred: true });
+const skipped = (error) => ({ status: "SKIPPED", error });
+const done = (result) => ({ status: "DONE", result });
+const asError = (code) => new AutomationError(code, "A ação não pôde ser executada.", 409);
+const reconnect = job => job.attempts >= 4 ? { status: "FAILED", error: "WHATSAPP_NOT_CONNECTED" }
+  : { status: "PENDING", error: "WHATSAPP_NOT_CONNECTED", retryAt: new Date(Date.now() + 30000 * 2 ** (job.attempts - 1)) };
+
+function phoneOf(input) {
+  if (typeof input !== "string" || !/^[+\d\s().-]+$/.test(input)) return null;
+  try { return normalizePairingPhone(input); } catch { return null; }
+}
+
+export async function scheduleRules(store, now = Date.now()) {
+  const rules = (await store.listRules({ enabledOnly: true })).filter(rule => rule.trigger.type !== "EVENT");
+  if (!rules.length || (await store.getStatus()).paused) return;
+  let after = null;
+  do {
+    const page = await store.listSubjects({ limit: 200, after });
+    const jobs = rules.flatMap(rule => page.subjects.flatMap(subject => {
+      const occurrence = scheduledEvent(rule, subject, now);
+      return occurrence ? planEvent(occurrence.event, [rule], now, occurrence.anniversary) : [];
+    }));
+    await store.enqueueJobs(jobs);
+    after = page.next;
+  } while (after);
+}
+
+async function customerTarget(account, event, data) {
+  const store = account.automationStore;
+  const id = typeof event.customerId === "string" && /^mek:[1-9]\d{0,17}$/.test(event.customerId) ? event.customerId.slice(4) : null;
+  const phone = phoneOf(data.customer?.phone);
+  const { rows: [known] } = await store.pool.query(`
+    SELECT c.id,c.phone,c.crm_status AS status,l.stage,
+      (SELECT value || '@lid' FROM mek_customer_identities WHERE account_id=c.account_id AND customer_id=c.id
+        AND kind='LID' ORDER BY value LIMIT 1) AS jid
+    FROM mek_customers c LEFT JOIN mek_ops_leads l ON l.account_id=c.account_id AND l.phone=c.phone
+    WHERE c.account_id=$1 AND c.merged_into IS NULL
+      AND (($2::bigint IS NOT NULL AND c.id=$2) OR ($2::bigint IS NULL AND $3::text IS NOT NULL AND c.phone=$3))
+    ORDER BY c.id LIMIT 1`, [account.id, id, phone]);
+  const address = known?.phone || phone;
+  return { id: known?.id || null, phone: address, jid: address ? `${address}@s.whatsapp.net` : known?.jid, known };
+}
+
+async function reservationIsCurrent(store, event) {
+  if (!event.reservationId || event.type === "RESERVATION_CANCELLED") return true;
+  const { rows: [current] } = await store.pool.query(`
+    SELECT payload FROM mek_automation_events
+    WHERE account_id=$1 AND payload->>'reservationId'=$2 AND payload->>'type' = ANY($3)
+    ORDER BY (payload->>'timestamp') DESC, received_at DESC LIMIT 1`,
+  [store.accountId, event.reservationId, ["RESERVATION_UPDATED", "RESERVATION_CONFIRMED", "RESERVATION_CANCELLED"]]);
+  if (!current) return true;
+  if (current.payload.type === "RESERVATION_CANCELLED") return false;
+  if (event.eventDate && current.payload.eventDate && timeValue(event.eventDate) !== timeValue(current.payload.eventDate)) {
+    return current.payload.timestamp <= event.timestamp;
+  }
+  return true;
+}
+
+export async function evaluateStoredEvent(event, rules, client) {
+  const tasks = planEvent(event, rules);
+  if (event.type !== "RESERVATION_UPDATED" || !event.reservationId || !event.eventDate) return tasks;
+  const { rows: [previous] } = await client.query(`
+    SELECT payload FROM mek_automation_events
+    WHERE account_id=$1 AND payload->>'reservationId'=$2
+      AND payload->>'type' IN ('RESERVATION_CONFIRMED','RESERVATION_CANCELLED')
+      AND payload->>'timestamp' <= $3
+    ORDER BY payload->>'timestamp' DESC,received_at DESC LIMIT 1`,
+  [event.accountId, event.reservationId, event.timestamp]);
+  if (previous?.payload.type !== "RESERVATION_CONFIRMED") return tasks;
+  const revision = { ...event, type: "RESERVATION_CONFIRMED",
+    metadata: { ...previous.payload.metadata, ...event.metadata } };
+  const reminders = planEvent(revision, rules).filter(job =>
+    ["BEFORE_DATE", "AFTER_DATE"].includes(job.payload.action.when.mode));
+  return [...tasks, ...reminders];
+}
+
+async function contactState(account, target, event) {
+  const { rows: [state] } = await account.automationStore.pool.query(`
+    SELECT
+      EXISTS(SELECT 1 FROM mek_whatsapp_messages m WHERE m.account_id=$1 AND direction='INBOUND'
+        AND (m.customer_id=$2 OR m.phone=$3 OR m.remote_jid=$4) AND received_at > now() - interval '24 hours'
+        AND received_at <= now() + interval '1 minute' AND raw_payload->>'sessionId'=$5) AS "recentInbound",
+      EXISTS(SELECT 1 FROM mek_whatsapp_messages m WHERE m.account_id=$1 AND direction='INBOUND'
+        AND (m.customer_id=$2 OR m.phone=$3 OR m.remote_jid=$4) AND received_at > $6) AS "hasResponded",
+      COALESCE((SELECT marketing_opt_in FROM mek_ops_leads WHERE account_id=$1 AND phone=$3),false) AS consent,
+      EXISTS(SELECT 1 FROM mek_whatsapp_messages m WHERE m.account_id=$1 AND direction='INBOUND'
+        AND (m.customer_id=$2 OR m.phone=$3 OR m.remote_jid=$4) AND received_at > now() - interval '24 hours'
+        AND trim(lower(m.content)) ~ '^(sair|stop|parar|cancelar)[.!]?$') AS "optedOut"`,
+  [account.id, target.id, target.phone, target.jid, account.sessionId, event.timestamp]);
+  return state;
+}
+
+async function nativeText(account, job, target, content) {
+  const { messageStore, manager } = account;
+  const requestId = `mek-automation-${job.id}`;
+  const messageId = generateMessageIDV2();
+  const reservation = await messageStore.reserveOutbound({ requestId, phone: target.phone, remoteJid: target.jid, content, messageId });
+  if (reservation.duplicate) {
+    const old = reservation.message;
+    if (["SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"].includes(old.status)) return done({ provider: "BAILEYS", messageId: old.whatsapp_message_id });
+    return { status: "UNCERTAIN", error: "PREVIOUS_SEND_NOT_CONFIRMED" };
+  }
+  let result;
+  try {
+    result = await manager.sendText({ remoteJid: target.jid, text: content, messageId });
+  } catch (error) {
+    if (error.code === "WHATSAPP_NOT_CONNECTED") {
+      await messageStore.markError(requestId, messageId, error);
+      return reconnect(job);
+    }
+    await messageStore.markUnconfirmed(requestId, messageId).catch(() => {});
+    return { status: "UNCERTAIN", error: "SEND_UNCONFIRMED" };
+  }
+  try {
+    const row = await messageStore.markSent(requestId, messageId, result);
+    if (!row) throw asError("SEND_CONFIRMATION_UNAVAILABLE");
+  } catch {
+    await messageStore.markUnconfirmed(requestId, messageId, true).catch(() => {});
+    return { status: "UNCERTAIN", error: "SENT_BUT_PERSISTENCE_UNCONFIRMED" };
+  }
+  return done({ provider: "BAILEYS", messageId: result.id });
+}
+
+async function send(account, job, rule, event, action, target, data, dryRun) {
+  const store = account.automationStore;
+  if (dryRun) return delay(60000, "MEK_DRY_RUN_BLOCKED");
+  if (!target.jid || (action.provider === "META" && !target.phone)) return skipped("CUSTOMER_CONTACT_MISSING");
+  const now = Date.now();
+  const permitted = nextAllowed(rule, now);
+  if (permitted > now) return delay(permitted - now, "OUTSIDE_ALLOWED_HOURS");
+  if (!await reservationIsCurrent(store, event)) return skipped("RESERVATION_CHANGED_OR_CANCELLED");
+  const promotion = rule.promotion;
+  if (promotion && (!promotion.enabled || !inPeriod(promotion, now))) return skipped("PROMOTION_INACTIVE");
+  const contact = await contactState(account, target, event);
+  if (contact.optedOut) return skipped("CUSTOMER_OPTED_OUT");
+  if (event.type === "WHATSAPP_NO_RESPONSE" && contact.hasResponded) return skipped("CUSTOMER_ALREADY_RESPONDED");
+  const marketing = Boolean(promotion || ["MARKETING", "PROMOTION", "REMARKETING"].includes(rule.category.toUpperCase()));
+  let content;
+  let model;
+  if (action.provider === "BAILEYS") {
+    if (marketing) return skipped("OFFICIAL_MARKETING_REQUIRED");
+    if (!contact.recentInbound) return skipped("WHATSAPP_RESPONSE_WINDOW_CLOSED");
+    if (!account.manager.getPublicStatus().connected) return reconnect(job);
+    content = renderMessage(action.message, data);
+    if (content.length > 4000 || !content.trim()) return skipped("INVALID_RENDERED_MESSAGE");
+  } else {
+    if (!contact.consent) return skipped("WHATSAPP_OPT_IN_REQUIRED");
+    if (account.meta.getChannelStatus().whatsappBusiness.status !== "CONFIGURED") return skipped("META_CONFIGURATION_REQUIRED");
+    model = { templateName: action.templateId, language: action.language };
+    const template = await account.meta.approvedTemplate(model);
+    if (template.category !== (marketing ? "MARKETING" : "UTILITY")) return skipped("TEMPLATE_CATEGORY_MISMATCH");
+  }
+  if (!await store.reserveSendSlot() || !await store.takeRecipientSlot(target.phone || target.jid)) return delay(35000, "RATE_LIMITED");
+  if (!await store.canExecute(job) || account.retiring) return delay(30000, "AUTOMATION_PAUSED");
+  if (promotion?.usageLimit && !await store.reservePromotion(job, promotion.usageLimit)) return skipped("PROMOTION_LIMIT_REACHED");
+  if (action.provider === "BAILEYS") return nativeText(account, job, target, content);
+  try {
+    const response = await account.meta.sendWhatsAppTemplate({ ...model, phone: target.phone, reference: `mek-auto-${job.id}` });
+    return done({ provider: "META", messageId: response.messageId, deliveryStatus: "SUBMITTED" });
+  } catch (error) {
+    if (error.uncertain) return { status: "UNCERTAIN", error: error.code || "META_SEND_UNCERTAIN" };
+    throw error;
+  }
+}
+
+async function crmAction(account, job, event, action, target, data) {
+  const store = account.automationStore;
+  if (action.type === "LOG_ACTIVITY" || action.type === "CREATE_REMINDER") {
+    return done({ kind: action.type, title: action.title, detail: renderMessage(action.message, data),
+      customerId: target.id, reservationId: event.reservationId ?? null, scheduledAt: job.dueAt });
+  }
+  if (action.type === "QUEUE_RULE") {
+    const visited = [...job.payload.chain, job.ruleId];
+    if (visited.length >= 5 || visited.includes(action.ruleId)) return skipped("AUTOMATION_CHAIN_LOOP");
+    if (!(await store.getRule(action.ruleId))?.enabled) return skipped("TARGET_RULE_DISABLED");
+    const result = await store.ingestEvent({ ...event, id: `auto-chain:${job.id}`, type: "AUTOMATION_CHAINED",
+      timestamp: new Date().toISOString(), metadata: { ...event.metadata, workflow: { targetRuleId: action.ruleId, visited } } });
+    return done({ eventId: result.event.id });
+  }
+  if (!target.id && !target.phone) return skipped("CUSTOMER_CONTACT_MISSING");
+  const customerId = target.id ?? (await account.messageStore.identity.resolve({
+    remoteJid: target.jid, phone: target.phone, name: data.customer?.name, createChat: false,
+  })).customerId;
+  if (!customerId) return skipped("CRM_CUSTOMER_MISSING");
+  if (action.type === "APPLY_LABEL") {
+    const label = await store.pool.query("SELECT 1 FROM mek_labels WHERE account_id=$1 AND id=$2", [account.id, action.labelId]);
+    if (!label.rowCount) return skipped("LABEL_NOT_FOUND");
+    await store.pool.query(`INSERT INTO mek_customer_labels(account_id,customer_id,label_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+      [account.id, customerId, action.labelId]);
+  }
+  if (action.type === "UPDATE_CRM") {
+    const date = timeValue(event.eventDate);
+    await store.pool.query(`UPDATE mek_customers SET notes=COALESCE($3,notes),crm_status=COALESCE($4,crm_status),
+      event_date=COALESCE($5,event_date) WHERE account_id=$1 AND id=$2`,
+    [account.id, customerId, action.notes ? renderMessage(action.notes, data) : null, action.status || null,
+      Number.isFinite(date) ? new Date(date) : null]);
+  }
+  if (action.type === "SET_STAGE") {
+    if (!target.phone) return skipped("CRM_PHONE_MISSING");
+    await account.operationsStore.transaction(async client => {
+      const { rows: [lead] } = await client.query(
+        "SELECT name,marketing_opt_in,consent_source FROM mek_ops_leads WHERE account_id=$1 AND phone=$2 FOR UPDATE", [account.id, target.phone]);
+      await account.operationsStore.writeLead(client, { phone: target.phone, stage: action.stage,
+        name: lead?.name || data.customer?.name || "", marketingOptIn: lead?.marketing_opt_in === true,
+        consentSource: lead?.consent_source ?? null, suppressAutomation: true });
+    });
+  }
+  return done({ customerId, kind: action.type });
+}
+
+export async function executeAutomationJob(account, job, { dryRun = false } = {}) {
+  const store = account.automationStore;
+  const settle = state => store.settleJob(job.id, { ...state, claimId: job.claimId });
+  try {
+    const rule = await store.getRule(job.ruleId);
+    if (!rule) return await settle(skipped("RULE_REMOVED"));
+    if (!await store.canExecute(job) || account.retiring) return await settle(delay(30000, "AUTOMATION_PAUSED"));
+    if (!inPeriod(rule, Date.now())) return await settle(skipped("RULE_OUTSIDE_VALIDITY"));
+    const { event, action } = job.payload;
+    if (!isDeepStrictEqual(rule.actions[job.actionIndex], action)) {
+      return await settle(skipped("ACTION_CHANGED"));
+    }
+    const customer = await store.getSubject(event.customerId);
+    const data = scope(event, account.name, rule.promotion);
+    if (customer) data.customer = { ...data.customer, ...customer };
+    const target = await customerTarget(account, event, data);
+    if (target.known) data.customer = { ...data.customer, ...Object.fromEntries(
+      Object.entries({ stage: target.known.stage, status: target.known.status }).filter(([, value]) => value != null),
+    ) };
+    if (!eligible(rule, data)) return await settle(skipped("CUSTOMER_NOT_ELIGIBLE"));
+    if ((action.type === "CREATE_REMINDER" || ["BEFORE_DATE", "AFTER_DATE"].includes(action.when.mode)) &&
+        !await reservationIsCurrent(store, event)) return await settle(skipped("RESERVATION_CHANGED_OR_CANCELLED"));
+    const outcome = action.type === "SEND_WHATSAPP"
+      ? await send(account, job, rule, event, action, target, data, dryRun)
+      : await crmAction(account, job, event, action, target, data);
+    return await settle(outcome);
+  } catch (error) {
+    if (error.retryable && !error.uncertain && job.attempts < 4) {
+      return settle({ status: "PENDING", error: error.code || "TEMPORARY",
+        retryAt: new Date(Date.now() + Math.max(10, error.retryAfterSeconds || 0) * 1000) });
+    }
+    return settle({ status: error.uncertain ? "UNCERTAIN" : "FAILED", error: error.code || error.name || "ACTION_FAILED" });
+  }
+}
+
+export function startAutomationWorker(account, { ready, dryRun }) {
+  const store = account.automationStore;
+  let nextScan = 0;
+  let busy = false;
+  return setInterval(async () => {
+    if (!ready() || busy || account.retiring) return;
+    busy = true;
+    try {
+      await store.processEvents(evaluateStoredEvent, { limit: 12 });
+      if (Date.now() >= nextScan) {
+        nextScan = Date.now() + 60000;
+        await scheduleRules(store);
+      }
+      const job = await store.claimJob();
+      if (job) await executeAutomationJob(account, job, { dryRun });
+    } catch (error) {
+      console.error("[AUTOMATIONS][WORKER]", error.code || error.name);
+    } finally {
+      busy = false;
+    }
+  }, 2500).unref();
+}

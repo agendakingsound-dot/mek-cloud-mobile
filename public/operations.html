@@ -173,15 +173,46 @@
         <div class="ops-section-heading">
           <div>
             <h2 id="rules-title">Automações</h2>
-            <p>Configure o modelo, o idioma e o tempo de espera de cada regra.</p>
+            <p>Combine eventos, horários e ações para a conta selecionada.</p>
+          </div>
+          <div class="ops-automation-actions" id="ops-automation-controls" hidden>
+            <button id="ops-automation-pause" class="button button-secondary" type="button">Pausar automações</button>
+            <button id="ops-automation-create" class="button button-primary" type="button">+ Nova automação</button>
           </div>
         </div>
-        <p id="ops-rules-provider" class="ops-note" role="status" hidden></p>
-        <div id="ops-rule-editor" class="ops-rule-grid"></div>
+        <p id="ops-automation-status" class="ops-note" role="status" hidden></p>
+        <div id="ops-automation-list" class="ops-rule-grid"></div>
+        <details class="ops-automation-presets">
+          <summary>Automações originais do WhatsApp Business</summary>
+          <p id="ops-rules-provider" class="ops-note" role="status" hidden></p>
+          <div id="ops-rule-editor" class="ops-rule-grid"></div>
+        </details>
       </section>
     </div>
     <noscript><p>Ative o JavaScript para usar o painel de operações.</p></noscript>
   </main>
+
+  <dialog class="ops-dialog ops-automation-dialog" id="ops-automation-dialog" aria-labelledby="ops-automation-title">
+    <form id="ops-automation-form">
+      <h2 id="ops-automation-title">Nova automação</h2>
+      <div id="ops-automation-fields" class="ops-automation-fields"></div>
+      <p id="ops-automation-form-status" class="ops-note" role="status" hidden></p>
+      <div class="ops-dialog-actions">
+        <button id="ops-automation-preview" class="button button-secondary" type="button">Prévia do público</button>
+        <button class="button button-quiet" type="button" data-close-dialog="ops-automation-dialog">Cancelar</button>
+        <button id="ops-automation-save" class="button button-primary" type="submit">Salvar automação</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="ops-dialog ops-automation-dialog" id="ops-automation-history" aria-labelledby="ops-automation-history-title">
+    <form method="dialog">
+      <h2 id="ops-automation-history-title">Histórico da automação</h2>
+      <p id="ops-automation-history-status" class="ops-note" role="status" hidden></p>
+      <ul id="ops-automation-history-list" class="ops-status-list"></ul>
+      <div class="ops-dialog-actions"><button class="button button-secondary" type="submit">Fechar</button></div>
+    </form>
+  </dialog>
 
   <dialog class="ops-dialog" id="ops-campaign-dialog" aria-labelledby="ops-campaign-dialog-title">
     <form id="ops-campaign-form">

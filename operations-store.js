@@ -163,10 +163,11 @@ export async function ensureOperationsSchema(pool) {
 }
 
 export class OperationsStore {
-  constructor(pool, { accountId = PRIMARY_ACCOUNT_ID, crm = null } = {}) {
+  constructor(pool, { accountId = PRIMARY_ACCOUNT_ID, crm = null, automationStore = null } = {}) {
     this.pool = pool;
     this.accountId = accountId;
     this.crm = crm;
+    this.automationStore = automationStore;
   }
 
   async transaction(work) {
@@ -236,8 +237,8 @@ export class OperationsStore {
     return leads.length;
   }
 
-  async writeLead(client, {phone, name, stage, marketingOptIn, consentSource, skipAutomation = false}) {
-    if (this.crm) await this.crm.resolve({ remoteJid: `${phone}@s.whatsapp.net`, phone, name, createChat: false }, client);
+  async writeLead(client, {phone, name, stage, marketingOptIn, consentSource, skipAutomation = false, suppressAutomation = false}) {
+    const identity = await this.crm?.resolve({ remoteJid: `${phone}@s.whatsapp.net`, phone, name, createChat: false }, client);
     const {rowCount: created} = await client.query(
       "INSERT INTO mek_ops_leads (account_id,phone,imported) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
       [this.accountId, phone, skipAutomation]);
@@ -264,13 +265,23 @@ export class OperationsStore {
     if (stage !== previous.stage && !skipAutomation) {
       const {rows: [event]} = await client.query(
         "INSERT INTO mek_ops_stage_events (account_id,phone,stage) VALUES ($1,$2,$3) RETURNING id", [this.accountId, phone, stage]);
-      await client.query(
+      if (!suppressAutomation) await client.query(
         `INSERT INTO mek_ops_jobs (account_id,rule_kind,source_key,phone,template_name,language,available_at,required_stage)
          SELECT account_id,kind,'stage:' || $3::bigint || ':' || kind,$1,template_name,language,
                 now() + delay_minutes * interval '1 minute',$2
          FROM mek_ops_rules WHERE account_id=$5 AND enabled AND $4
            AND (($2='QUOTE' AND kind='FOLLOW_UP') OR ($2='COMPLETED' AND kind IN ('AFTER_SALES','REMARKETING')))
          ON CONFLICT DO NOTHING`, [phone, stage, event.id, marketingOptIn, this.accountId]);
+      if (!suppressAutomation && this.automationStore && identity?.customerId) {
+        await this.automationStore.ingestEvent({ id: `crm-stage:${event.id}`, type: "CRM_STAGE_CHANGED",
+          customerId: `mek:${identity.customerId}`, timestamp: new Date().toISOString(),
+          metadata: { customer: { name, phone, stage, previous_stage: previous.stage, segment: "LEAD" } } }, client);
+      }
+    }
+    if (!skipAutomation && !suppressAutomation && created && this.automationStore && identity?.customerId) {
+      await this.automationStore.ingestEvent({ id: `crm-lead:${identity.customerId}`, type: "CRM_LEAD_CREATED",
+        customerId: `mek:${identity.customerId}`, timestamp: new Date().toISOString(),
+        metadata: { customer: { name, phone, stage, segment: "LEAD" } } }, client);
     }
     return lead;
   }
@@ -387,10 +398,6 @@ export class OperationsStore {
 
   async claimJob() {
     return this.transaction(async client => {
-      const {rowCount: permitted} = await client.query(
-        "UPDATE mek_ops_worker SET next_send_at=now() + interval '3 seconds' WHERE id=1 AND account_id=$1 AND next_send_at<=now()",
-        [this.accountId]);
-      if (!permitted) return null;
       await client.query(`UPDATE mek_ops_jobs SET status='UNCERTAIN',error='A tentativa anterior terminou sem confirmação.',updated_at=now()
         WHERE account_id=$1 AND status='SENDING' AND updated_at < now() - interval '5 minutes'`, [this.accountId]);
       await client.query(`UPDATE mek_ops_jobs q SET status='SKIPPED',error='Contato ou regra já não atende aos critérios do envio.',updated_at=now()
@@ -405,10 +412,21 @@ export class OperationsStore {
       await client.query(`UPDATE mek_ops_campaigns c SET status='COMPLETED' WHERE c.account_id=$1 AND status='RUNNING'
         AND NOT EXISTS (SELECT 1 FROM mek_ops_jobs q WHERE q.account_id=c.account_id AND q.campaign_id=c.id
                         AND q.status IN ('PENDING','SENDING'))`, [this.accountId]);
+      const {rowCount: permitted} = await client.query(
+        `UPDATE mek_ops_worker SET next_send_at=now() + interval '3 seconds'
+         WHERE id=1 AND account_id=$1 AND next_send_at<=now()
+           AND EXISTS (SELECT 1 FROM mek_ops_jobs q LEFT JOIN mek_ops_campaigns c ON c.account_id=q.account_id AND c.id=q.campaign_id
+             WHERE q.account_id=$1 AND q.status='PENDING' AND q.available_at<=now() AND
+               (c.status='RUNNING' OR (q.rule_kind IS NOT NULL AND
+                NOT EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$1 AND paused))))`,
+        [this.accountId]);
+      if (!permitted) return null;
       const {rows: [job]} = await client.query(`
         WITH next AS (
           SELECT q.id FROM mek_ops_jobs q LEFT JOIN mek_ops_campaigns c ON c.account_id=q.account_id AND c.id=q.campaign_id
-          WHERE q.account_id=$1 AND q.status='PENDING' AND q.available_at<=now() AND (c.status='RUNNING' OR q.rule_kind IS NOT NULL)
+          WHERE q.account_id=$1 AND q.status='PENDING' AND q.available_at<=now()
+            AND (c.status='RUNNING' OR (q.rule_kind IS NOT NULL AND
+              NOT EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$1 AND paused)))
           ORDER BY q.available_at,q.id FOR UPDATE OF q SKIP LOCKED LIMIT 1
         )
         UPDATE mek_ops_jobs q SET status='SENDING',attempts=q.attempts+1,updated_at=now()
@@ -426,7 +444,8 @@ export class OperationsStore {
         AND (q.rule_kind='WELCOME' OR l.marketing_opt_in)
         AND (q.expires_at IS NULL OR q.expires_at>now())
         AND (q.required_stage IS NULL OR l.stage=q.required_stage)
-        AND (c.status='RUNNING' OR (r.enabled AND r.template_name=q.template_name AND r.language=q.language))
+        AND (c.status='RUNNING' OR (r.enabled AND r.template_name=q.template_name AND r.language=q.language
+          AND NOT EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$2 AND paused)))
     `, [job.id,this.accountId]);
     return rowCount === 1;
   }
@@ -434,8 +453,9 @@ export class OperationsStore {
   async deferOrSkipJob(id) {
     await this.pool.query(`
       WITH decision AS (
-        SELECT q.id, COALESCE(c.status='PAUSED' AND l.marketing_opt_in
-          AND (q.required_stage IS NULL OR l.stage=q.required_stage),false) defer
+        SELECT q.id, (COALESCE(c.status='PAUSED' AND l.marketing_opt_in
+          AND (q.required_stage IS NULL OR l.stage=q.required_stage),false) OR
+          (q.rule_kind IS NOT NULL AND EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$2 AND paused))) defer
         FROM mek_ops_jobs q JOIN mek_ops_leads l ON l.account_id=q.account_id AND l.phone=q.phone
         LEFT JOIN mek_ops_campaigns c ON c.account_id=q.account_id AND c.id=q.campaign_id
         WHERE q.id=$1 AND q.account_id=$2

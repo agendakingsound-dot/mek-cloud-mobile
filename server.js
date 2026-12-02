@@ -12,6 +12,7 @@ import { generateRequestId, normalizePhone, phoneToJid } from "./message-store.j
 import { ensureOperationsSchema } from "./operations-store.js";
 import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
 import { operationsRouter } from "./operations-routes.js";
+import { automationRoutes } from "./automation-routes.js";
 
 const app = express();
 const { version: VERSION } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -81,17 +82,31 @@ function constantTimeEqual(a, b) {
   return crypto.timingSafeEqual(aBuffer, bBuffer);
 }
 
-async function recordWhatsAppLead(accountId, { phone, whatsappMessageId, content, rawPayload, occurredAt }) {
-  if (!operationsReady || !/^[1-9]\d{9,14}$/.test(phone)) return;
+async function recordWhatsAppLead(accountId, { phone, whatsappMessageId, content, rawPayload, occurredAt, message }) {
+  if (!operationsReady) return;
   const seconds = Number(rawPayload?.messageTimestamp);
   const timestamp = Number.isFinite(seconds) && seconds > 0 && seconds * 1000 <= Date.now() + 60_000
     ? new Date(seconds * 1000) : occurredAt;
   const optOut = /^(?:sair|stop|parar|cancelar)[.!]?$/i.test(content?.trim() || "");
   const account = registry.entries.get(accountId);
   if (!account) return;
-  await account.operationsStore.recordInboundLead({
-    phone, messageId: whatsappMessageId, occurredAt: timestamp, optOut,
-    name: String(rawPayload?.pushName || "").slice(0, 120),
+  const name = String(rawPayload?.pushName || "").slice(0, 120);
+  if (/^[1-9]\d{9,14}$/.test(phone || "")) {
+    await account.operationsStore.recordInboundLead({ phone, messageId: whatsappMessageId, occurredAt: timestamp, optOut, name });
+  }
+  if (!message?.customer_id || !whatsappMessageId || optOut || new Date(timestamp).getTime() <= Date.now() - 86400000) return;
+  const event = { id: `wa-in:${whatsappMessageId}`, type: "WHATSAPP_MESSAGE_RECEIVED",
+    customerId: `mek:${message.customer_id}`, timestamp: new Date(timestamp).toISOString(),
+    metadata: { customer: { ...(name ? { name } : {}), ...(phone ? { phone } : {}) },
+      message: { text: String(content || "").slice(0, 1500) }, conversationId: message.chat_id } };
+  await account.automationStore.transaction(async client => {
+    await account.automationStore.ingestEvent(event, client);
+    const { rowCount: previous } = await client.query(`SELECT 1 FROM mek_whatsapp_messages
+      WHERE account_id=$1 AND customer_id=$2 AND id<$3 AND direction='INBOUND' LIMIT 1`,
+    [accountId, message.customer_id, message.id]);
+    if (!previous) await account.automationStore.ingestEvent({
+      ...event, id: `wa-first:${message.customer_id}`, type: "WHATSAPP_FIRST_MESSAGE",
+    }, client);
   });
 }
 
@@ -112,7 +127,7 @@ async function receiveMetaWebhook(req, res) {
   let payload;
   try { payload = JSON.parse(req.body.toString("utf8")); } catch { return res.sendStatus(400); }
   try {
-    const { messageStore, operationsStore } = await registry.get();
+    const { messageStore, operationsStore, automationStore } = await registry.get();
     const { messages, receipts } = parseMetaWebhook(payload);
     const active = new Map();
     for (const message of messages) {
@@ -120,7 +135,7 @@ async function receiveMetaWebhook(req, res) {
       const expectedId = isWhatsApp ? process.env.META_WHATSAPP_PHONE_NUMBER_ID : process.env.META_PAGE_ID;
       if (!expectedId || message.destinationId !== expectedId) continue;
       const phone = isWhatsApp ? message.sender : null;
-      await messageStore.recordInbound({
+      const stored = await messageStore.recordInbound({
         remoteJid: isWhatsApp ? `${message.sender}@s.whatsapp.net` : `${message.sender}@messenger`,
         phone, whatsappMessageId: message.id, messageType: message.type,
         content: message.text, occurredAt: message.timestamp,
@@ -128,13 +143,14 @@ async function receiveMetaWebhook(req, res) {
       });
       if (isWhatsApp) await recordWhatsAppLead(PRIMARY_ACCOUNT_ID, {
         phone, whatsappMessageId: message.id, content: message.text, occurredAt: message.timestamp,
-        rawPayload: { pushName: message.name },
+        rawPayload: { pushName: message.name }, message: stored,
       });
       active.set(isWhatsApp ? "whatsappBusiness" : "messenger", expectedId);
     }
     for (const receipt of receipts) {
       if (receipt.destinationId === process.env.META_WHATSAPP_PHONE_NUMBER_ID) {
         await operationsStore.recordReceipt(receipt);
+        await automationStore.recordReceipt(receipt);
         active.set("whatsappBusiness", receipt.destinationId);
       }
     }
@@ -424,6 +440,13 @@ async function sendTextMessage(req, res) {
   try {
     const stored = await messageStore.markSent(requestId, messageId, sendResult);
     if (!stored) throw new Error("Reserva da mensagem indisponível.");
+    if (stored.customer_id) {
+      await req.mekAccount.automationStore.ingestEvent({
+        id: `wa-out:${requestId}`, type: "WHATSAPP_NO_RESPONSE",
+        customerId: `mek:${stored.customer_id}`, timestamp: sendResult.timestamp,
+        metadata: { customer: phone ? { phone } : {}, conversationId: stored.chat_id },
+      }).catch(error => console.error("[AUTOMATIONS][OUTBOUND_EVENT]", error.code || error.name));
+    }
     return res.status(201).json({
       ok: stored.status !== "ERROR",
       duplicate: false,
@@ -677,6 +700,8 @@ app.post("/api/whatsapp/logout", requireAdmin, sensitive("logout", 6), selectAcc
   }
 });
 
+app.use(automationRoutes({ registry, requireAdmin, requireApi, selectAccount,
+  ready: () => schemaReady && operationsReady, limitEvents: sensitive("erp-events", 240) }));
 app.use("/api/admin", accountsRouter({ registry, requireAdmin, selectAccount, sensitive, ready: () => schemaReady && operationsReady }));
 app.use("/api/admin", operationsRouter({
   requireAdmin, ready: () => operationsReady && schemaReady,
