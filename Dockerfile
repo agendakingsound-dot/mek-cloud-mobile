@@ -6,14 +6,14 @@ WORKDIR /app
 # A imagem Alpine é mínima e não inclui o executável git por padrão.
 RUN apk add --no-cache git openssh-client
 
-COPY package.json ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
 # Arquivos da aplicação.
 # Hotfixes carregados pelo package.json antes do server.js:
 # - single-session-hotfix.js: lock exclusivo da sessão WhatsApp no PostgreSQL
 # - dry-run-hotfix.js: bloqueio total do socket com MEK_DRY_RUN=1
-COPY server.js db.js auth-store.js whatsapp.js message-store.js operations-store.js operations-routes.js meta-channels.js lid-hotfix.js single-session-hotfix.js dry-run-hotfix.js ./
+COPY server.js db.js auth-store.js whatsapp.js message-store.js identity-resolver.js accounts-store.js accounts-routes.js account-registry.js operations-store.js operations-routes.js meta-channels.js lid-hotfix.js single-session-hotfix.js dry-run-hotfix.js ./
 COPY public ./public
 COPY test ./test
 

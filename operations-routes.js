@@ -1,4 +1,5 @@
 import express from "express";
+import { AccountError, PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
 import { AUDIENCES, OperationsError, RULES, STAGES } from "./operations-store.js";
 import { normalizePairingPhone } from "./whatsapp.js";
 
@@ -81,37 +82,43 @@ async function checkTemplate(meta, model, category, dryRun) {
   }
 }
 
-export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, meta, dryRun }) {
+export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, meta, dryRun, resolveAccount }) {
   const router = express.Router();
-  router.use(requireAdmin);
-  router.use((_req, res, next) => {
+  router.use(["/operations", "/leads", "/campaigns", "/automations"], requireAdmin, async (req, res, next) => {
     if (!ready()) return res.status(503).json({
       error: "OPERATIONS_NOT_READY", message: "O banco da operação está indisponível.",
     });
+    const account = resolveAccount ? await resolveAccount(req) : {
+      id: PRIMARY_ACCOUNT_ID, operationsStore: store, whatsappStatus, meta,
+    };
+    if (!account?.operationsStore) fail("ACCOUNT_NOT_FOUND", "Conta não encontrada.", 404);
+    req.operationsAccount = account;
     next();
   });
 
-  router.get("/operations", async (_req, res) => {
+  router.get("/operations", async (req, res) => {
+    const { id, operationsStore: store, whatsappStatus, meta,
+      metaEnv = id === PRIMARY_ACCOUNT_ID ? process.env : {} } = req.operationsAccount;
     const [metrics, rules, channelActivity] = await Promise.all([
       store.getSummary(), store.listRules(),
-      store.getChannelActivity(process.env.META_WHATSAPP_PHONE_NUMBER_ID, process.env.META_PAGE_ID),
+      store.getChannelActivity(metaEnv.META_WHATSAPP_PHONE_NUMBER_ID, metaEnv.META_PAGE_ID),
     ]);
     const channels = { whatsapp: whatsappStatus(), ...meta.getChannelStatus() };
     for (const key of ["whatsappBusiness", "messenger", "facebook"]) {
       const lastEventAt = channelActivity[key === "facebook" ? "messenger" : key];
       if (channels[key].status === "CONFIGURED" && lastEventAt) channels[key] = { status: "ACTIVE", lastEventAt };
     }
-    res.json({ metrics, channels, rules, dryRun });
+    res.json({ accountId: id, metrics, channels, rules, dryRun });
   });
 
   router.get("/leads", async (req, res) => {
     const search = field(req.query.search ?? "", 100, "um termo de busca");
-    res.json(await store.listLeads({ ...page(req.query, /^[1-9]\d{9,14}$/, 50), search }));
+    res.json(await req.operationsAccount.operationsStore.listLeads({ ...page(req.query, /^[1-9]\d{9,14}$/, 50), search }));
   });
 
   router.post("/leads", async (req, res) => {
     const data = req.body ?? {};
-    const lead = await store.saveLead({
+    const lead = await req.operationsAccount.operationsStore.saveLead({
       ...leadOptions(data), phone: phone(data.phone), name: field(data.name ?? "", 120, "o nome"),
     });
     res.json({ lead });
@@ -130,17 +137,17 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
       unique.set(normalized, { ...options, phone: normalized, name });
     }
     const contacts = [...unique.values()].sort((a, b) => a.phone.localeCompare(b.phone));
-    res.status(201).json({ imported: await store.importLeads(contacts) });
+    res.status(201).json({ imported: await req.operationsAccount.operationsStore.importLeads(contacts) });
   });
 
-  router.get("/campaigns", async (_req, res) => {
-    res.json({ campaigns: await store.listCampaigns() });
+  router.get("/campaigns", async (req, res) => {
+    res.json({ campaigns: await req.operationsAccount.operationsStore.listCampaigns() });
   });
 
   router.post("/campaigns", async (req, res) => {
     const data = req.body ?? {};
     if (!AUDIENCES.includes(data.audience)) fail("INVALID_AUDIENCE", "Selecione um público válido.");
-    const campaign = await store.createCampaign({
+    const campaign = await req.operationsAccount.operationsStore.createCampaign({
       ...template(data, true), name: field(data.name, 100, "o nome da campanha", true), audience: data.audience,
     });
     res.status(201).json({ campaign });
@@ -151,15 +158,16 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
     next();
   });
 
-  async function findCampaign(id) {
+  async function findCampaign(store, id) {
     const campaign = await store.getCampaign(id);
     if (!campaign) fail("CAMPAIGN_NOT_FOUND", "Campanha não encontrada.", 404);
     return campaign;
   }
 
   router.get("/campaigns/:id", async (req, res) => {
+    const { operationsStore: store } = req.operationsAccount;
     const options = page(req.query, /^[1-9]\d{0,17}$/, 40);
-    const campaign = await findCampaign(req.params.id);
+    const campaign = await findCampaign(store, req.params.id);
     const [eligibleContacts, queue] = await Promise.all([
       campaign.status === "DRAFT" ? store.countAudience(campaign.audience) : null,
       store.listCampaignJobs(campaign.id, options),
@@ -168,7 +176,8 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
   });
 
   router.post("/campaigns/:id/start", async (req, res) => {
-    const campaign = await findCampaign(req.params.id);
+    const { operationsStore: store, meta } = req.operationsAccount;
+    const campaign = await findCampaign(store, req.params.id);
     if (campaign.status === "RUNNING") return res.json({ campaign });
     if (campaign.status === "COMPLETED") fail("CAMPAIGN_COMPLETED", "Esta fila já foi concluída.", 409);
     const expected = req.body?.expectedAudienceCount;
@@ -180,12 +189,13 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
   });
 
   router.post("/campaigns/:id/pause", async (req, res) => {
-    const campaign = await store.pauseCampaign(req.params.id);
+    const campaign = await req.operationsAccount.operationsStore.pauseCampaign(req.params.id);
     if (!campaign) fail("CAMPAIGN_NOT_FOUND", "Campanha não encontrada.", 404);
     res.json({ campaign });
   });
 
   router.put("/automations/:kind", async (req, res) => {
+    const { operationsStore: store, meta } = req.operationsAccount;
     const { kind } = req.params;
     if (!RULES.includes(kind)) fail("RULE_NOT_FOUND", "Automação não encontrada.", 404);
     const data = req.body ?? {};
@@ -200,7 +210,9 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
   });
 
   router.use((error, _req, res, _next) => {
-    if (error instanceof OperationsError) return res.status(error.status).json({ error: error.code, message: error.message });
+    if (error instanceof OperationsError || error instanceof AccountError) {
+      return res.status(error.status).json({ error: error.code, message: error.message });
+    }
     console.error("[OPERATIONS][API]", error.code || error.name);
     res.status(503).json({ error: "OPERATIONS_UNAVAILABLE", message: "Não foi possível concluir a operação." });
   });
@@ -211,7 +223,7 @@ export function startOperationsWorker({ store, ready, meta, dryRun }) {
   if (dryRun || meta.getChannelStatus().whatsappBusiness.status !== "CONFIGURED") return;
   let running = false;
   const approved = new Map();
-  setInterval(async () => {
+  return setInterval(async () => {
     if (!ready() || running) return;
     running = true;
     let job;

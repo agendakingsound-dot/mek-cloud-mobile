@@ -1,12 +1,12 @@
 {
   "name": "mek-cloud-mobile",
-  "version": "0.4.0-alpha.5",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "MEK Cloud Mobile v0.4.0 experimental - Baileys v7 com roteamento PN/LID nativo, idempotencia e historico PostgreSQL",
   "scripts": {
     "start": "node --import ./single-session-hotfix.js --import ./dry-run-hotfix.js server.js",
-    "check": "node --check server.js && node --check db.js && node --check auth-store.js && node --check whatsapp.js && node --check message-store.js && node --check single-session-hotfix.js && node --check dry-run-hotfix.js && node --check meta-channels.js && node --check operations-store.js && node --check operations-routes.js && node --check public/assets/admin.js && node --check public/assets/conversations.js && node --check public/assets/operations.js && node --test"
+    "check": "node --check server.js && node --check db.js && node --check auth-store.js && node --check whatsapp.js && node --check message-store.js && node --check identity-resolver.js && node --check accounts-store.js && node --check accounts-routes.js && node --check account-registry.js && node --check single-session-hotfix.js && node --check dry-run-hotfix.js && node --check meta-channels.js && node --check operations-store.js && node --check operations-routes.js && node --check public/assets/account-selection.js && node --check public/assets/admin.js && node --check public/assets/conversations.js && node --check public/assets/operations.js && node --test"
   },
   "engines": {
     "node": ">=20"

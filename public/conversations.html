@@ -7,7 +7,7 @@
   <title>Conversas | MEK Cloud Mobile</title>
   <link rel="stylesheet" href="/assets/panel.css">
   <link rel="stylesheet" href="/assets/conversations.css">
-  <script src="/assets/conversations.js" defer></script>
+  <script src="/assets/conversations.js" type="module"></script>
 </head>
 <body>
   <header class="topbar">
@@ -47,9 +47,17 @@
     </section>
 
     <div id="conversation-workspace" class="conversation-workspace" hidden>
+      <aside class="conversation-accounts" aria-labelledby="conversation-accounts-title">
+        <h2 id="conversation-accounts-title">Contas</h2>
+        <ul class="conversation-list" id="conversation-accounts"></ul>
+        <p id="conversation-accounts-status" class="conversation-note" role="status"></p>
+        <a class="admin-text-link" href="/">Gerenciar contas</a>
+      </aside>
       <aside class="conversation-sidebar" aria-labelledby="conversation-list-title">
         <div class="conversation-sidebar-head">
+          <button id="back-to-accounts" class="button button-secondary conversation-accounts-back" type="button">Contas</button>
           <h2 id="conversation-list-title">Histórico</h2>
+          <p id="conversation-account-name" class="conversation-note"></p>
           <label class="field conversation-search">
             <span class="conversation-visually-hidden">Buscar na lista de conversas</span>
             <input id="conversation-search" type="search" placeholder="Buscar pelo número ou mensagem" maxlength="100" autocomplete="off">
@@ -76,6 +84,10 @@
               <p id="conversation-thread-detail"></p>
             </div>
           </header>
+          <div class="conversation-labels" id="conversation-labels" hidden>
+            <ul id="conversation-label-list" aria-label="Etiquetas do cliente"></ul>
+            <button id="conversation-edit-labels" class="button button-secondary" type="button">Editar etiquetas</button>
+          </div>
           <div id="conversation-log" class="conversation-log" tabindex="0" aria-label="Histórico de mensagens">
             <button id="load-older-messages" class="button button-secondary conversation-message-more" type="button" hidden>Carregar mensagens anteriores</button>
             <p id="conversation-thread-status" class="conversation-note conversation-thread-status" role="status"></p>
@@ -94,6 +106,27 @@
       </section>
     </div>
   </main>
+
+  <dialog id="conversation-label-dialog" class="conversation-dialog" aria-labelledby="conversation-label-title">
+    <form id="conversation-label-form">
+      <h2 id="conversation-label-title">Etiquetas do cliente</h2>
+      <fieldset id="conversation-label-options" class="conversation-label-options">
+        <legend class="conversation-visually-hidden">Etiquetas desta conta</legend>
+      </fieldset>
+      <p id="conversation-label-status" class="conversation-note" role="status"></p>
+      <div class="conversation-dialog-actions">
+        <button class="button button-secondary" id="conversation-label-cancel" type="button">Cancelar</button>
+        <button class="button button-primary" id="conversation-label-save" type="submit">Salvar etiquetas</button>
+      </div>
+    </form>
+    <form id="conversation-new-label-form" class="conversation-new-label">
+      <label class="field">
+        <span>Nova etiqueta desta conta</span>
+        <input id="conversation-new-label" maxlength="80" required autocomplete="off">
+      </label>
+      <button class="button button-secondary" id="conversation-new-label-save" type="submit">Criar etiqueta</button>
+    </form>
+  </dialog>
 
   <dialog id="conversation-new-dialog" class="conversation-dialog" aria-labelledby="conversation-new-title">
     <form id="conversation-new-form">

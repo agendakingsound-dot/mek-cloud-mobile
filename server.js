@@ -4,12 +4,14 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import { generateMessageIDV2 } from "@whiskeysockets/baileys";
 import { createPool, databaseStatus, ensureSchema } from "./db.js";
-import { PostgresAuthStore } from "./auth-store.js";
-import { normalizePairingPhone, WhatsAppManager } from "./whatsapp.js";
-import { MessageStore, generateRequestId, normalizePhone, phoneToJid } from "./message-store.js";
-import { ensureOperationsSchema, OperationsStore } from "./operations-store.js";
-import { MetaChannels, parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
-import { operationsRouter, startOperationsWorker } from "./operations-routes.js";
+import { AccountError, PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
+import { AccountRegistry } from "./account-registry.js";
+import { accountsRouter } from "./accounts-routes.js";
+import { normalizePairingPhone } from "./whatsapp.js";
+import { generateRequestId, normalizePhone, phoneToJid } from "./message-store.js";
+import { ensureOperationsSchema } from "./operations-store.js";
+import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
+import { operationsRouter } from "./operations-routes.js";
 
 const app = express();
 const { version: VERSION } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -25,16 +27,15 @@ const DRY_RUN_ENABLED = /^(1|true|yes|on)$/i.test(
 );
 const startedAt = new Date();
 const pool = createPool();
-const operationsStore = pool ? new OperationsStore(pool) : null;
-const meta = new MetaChannels();
-const messageStore = pool ? new MessageStore(pool, { onInbound: recordWhatsAppLead }) : null;
+const registry = pool ? new AccountRegistry(pool, {
+  dryRun: DRY_RUN_ENABLED, ready: () => schemaReady && operationsReady, onInbound: recordWhatsAppLead,
+}) : null;
 let schemaReady = false;
 let operationsReady = false;
-let whatsappReady = false;
-let whatsapp = null;
-let pairingInProgress = false;
+let refreshing = false;
 
 app.disable("x-powered-by");
+app.set("trust proxy", "loopback, linklocal, uniquelocal");
 app.get("/webhooks/meta", verifyMetaWebhook);
 app.post("/webhooks/meta", express.raw({ type: "application/json", limit: "1mb", inflate: false }), receiveMetaWebhook);
 app.use(express.json({ limit: "1mb" }));
@@ -49,8 +50,8 @@ function uptimeSeconds() {
   return Math.floor((Date.now() - startedAt.getTime()) / 1000);
 }
 
-function publicWhatsAppStatus() {
-  if (whatsapp) return whatsapp.getPublicStatus();
+function publicWhatsAppStatus(account = registry?.entries.get(PRIMARY_ACCOUNT_ID)) {
+  if (account) return account.whatsappStatus();
 
   if (DRY_RUN_ENABLED) {
     return {
@@ -80,13 +81,15 @@ function constantTimeEqual(a, b) {
   return crypto.timingSafeEqual(aBuffer, bBuffer);
 }
 
-async function recordWhatsAppLead({ phone, whatsappMessageId, content, rawPayload, occurredAt }) {
+async function recordWhatsAppLead(accountId, { phone, whatsappMessageId, content, rawPayload, occurredAt }) {
   if (!operationsReady || !/^[1-9]\d{9,14}$/.test(phone)) return;
   const seconds = Number(rawPayload?.messageTimestamp);
   const timestamp = Number.isFinite(seconds) && seconds > 0 && seconds * 1000 <= Date.now() + 60_000
     ? new Date(seconds * 1000) : occurredAt;
   const optOut = /^(?:sair|stop|parar|cancelar)[.!]?$/i.test(content?.trim() || "");
-  await operationsStore.recordInboundLead({
+  const account = registry.entries.get(accountId);
+  if (!account) return;
+  await account.operationsStore.recordInboundLead({
     phone, messageId: whatsappMessageId, occurredAt: timestamp, optOut,
     name: String(rawPayload?.pushName || "").slice(0, 120),
   });
@@ -105,10 +108,11 @@ async function receiveMetaWebhook(req, res) {
   const signature = req.get("x-hub-signature-256") || "";
   if (!verifyMetaWebhookSignature(req.body, signature, process.env.META_APP_SECRET)) return res.sendStatus(403);
   if (DRY_RUN_ENABLED) return res.sendStatus(200);
-  if (!operationsReady || !messageStore) return res.sendStatus(503);
+  if (!operationsReady || !registry) return res.sendStatus(503);
   let payload;
   try { payload = JSON.parse(req.body.toString("utf8")); } catch { return res.sendStatus(400); }
   try {
+    const { messageStore, operationsStore } = await registry.get();
     const { messages, receipts } = parseMetaWebhook(payload);
     const active = new Map();
     for (const message of messages) {
@@ -122,7 +126,7 @@ async function receiveMetaWebhook(req, res) {
         content: message.text, occurredAt: message.timestamp,
         rawPayload: { channel: message.channel, pageId: isWhatsApp ? null : message.destinationId, pushName: message.name },
       });
-      if (isWhatsApp) await recordWhatsAppLead({
+      if (isWhatsApp) await recordWhatsAppLead(PRIMARY_ACCOUNT_ID, {
         phone, whatsappMessageId: message.id, content: message.text, occurredAt: message.timestamp,
         rawPayload: { pushName: message.name },
       });
@@ -142,6 +146,29 @@ async function receiveMetaWebhook(req, res) {
   }
 }
 
+const rateLimits = new Map();
+
+function limited(req, res, scope, limit) {
+  const now = Date.now();
+  const key = `${scope}:${req.ip}`;
+  if (rateLimits.size >= 2048) {
+    for (const [entry, item] of rateLimits) if (item.expires <= now) rateLimits.delete(entry);
+    if (rateLimits.size >= 2048 && !rateLimits.has(key)) rateLimits.delete(rateLimits.keys().next().value);
+  }
+  let item = rateLimits.get(key);
+  if (!item || item.expires <= now) {
+    item = { count: 0, expires: now + 60_000 };
+    rateLimits.set(key, item);
+  }
+  if (++item.count <= limit) return false;
+  res.set("Retry-After", String(Math.ceil((item.expires - now) / 1000))).status(429).json({ error: "RATE_LIMITED" });
+  return true;
+}
+
+function sensitive(scope, limit) {
+  return (req, res, next) => { if (!limited(req, res, scope, limit)) next(); };
+}
+
 function requireAdmin(req, res, next) {
   if (!ADMIN_TOKEN) {
     return res.status(503).json({
@@ -154,6 +181,7 @@ function requireAdmin(req, res, next) {
   const expected = `Bearer ${ADMIN_TOKEN}`;
 
   if (!constantTimeEqual(authorization, expected)) {
+    if (limited(req, res, "admin-auth", 20)) return;
     return res.status(401).json({ error: "UNAUTHORIZED" });
   }
 
@@ -172,9 +200,18 @@ function requireApi(req, res, next) {
   const expected = `Bearer ${API_TOKEN}`;
 
   if (!constantTimeEqual(authorization, expected)) {
+    if (limited(req, res, "api-auth", 30)) return;
     return res.status(401).json({ error: "UNAUTHORIZED" });
   }
 
+  next();
+}
+
+async function selectAccount(req, res, next) {
+  if (!schemaReady || !registry) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+  const id = req.get("X-MEK-Account") || PRIMARY_ACCOUNT_ID;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return res.status(400).json({ error: "INVALID_ACCOUNT" });
+  req.mekAccount = await registry.get(id);
   next();
 }
 
@@ -199,7 +236,7 @@ function whatsappActionError(res, error, fallback) {
   return res.status(500).json({ error: fallback });
 }
 
-async function waitForPairingReady(timeoutMs = 15000) {
+async function waitForPairingReady(whatsapp, timeoutMs = 15000) {
   const started = Date.now();
 
   while (Date.now() - started < timeoutMs) {
@@ -222,14 +259,14 @@ async function waitForPairingReady(timeoutMs = 15000) {
 }
 
 async function bootstrapDatabaseAndWhatsApp() {
-  if (!pool) {
-    schemaReady = false;
-    return;
-  }
+  if (!pool || refreshing) return;
+  refreshing = true;
 
   try {
-    await ensureSchema(pool);
-    schemaReady = true;
+    if (!schemaReady) {
+      await ensureSchema(pool, { legacySession: SESSION_ID, legacyPhone: PAIRING_PHONE });
+      schemaReady = true;
+    }
     if (!operationsReady) {
       try {
         await ensureOperationsSchema(pool);
@@ -239,28 +276,17 @@ async function bootstrapDatabaseAndWhatsApp() {
       }
     }
 
-    if (!whatsappReady) {
-      const authStore = new PostgresAuthStore(pool, SESSION_ID);
-      whatsapp = new WhatsAppManager(pool, authStore, messageStore, { pairingPhone: PAIRING_PHONE });
-      whatsappReady = true;
-      await whatsapp.initialize();
-    }
+    await registry.refresh();
   } catch (error) {
-    schemaReady = false;
-    console.error("[BOOTSTRAP]", error.message);
+    console.error("[BOOTSTRAP]", error.code || error.name);
+  } finally {
+    refreshing = false;
   }
 }
 
 await bootstrapDatabaseAndWhatsApp();
 
-setInterval(() => {
-  if (!schemaReady || !operationsReady || !whatsappReady) {
-    bootstrapDatabaseAndWhatsApp().catch((error) => {
-      console.error("[BOOTSTRAP][RETRY]", error.message);
-    });
-  }
-}, 15000).unref();
-startOperationsWorker({ store: operationsStore, ready: () => operationsReady && schemaReady, meta, dryRun: DRY_RUN_ENABLED });
+setInterval(bootstrapDatabaseAndWhatsApp, 15000).unref();
 
 app.get("/health", async (_req, res) => {
   const database = await databaseStatus(pool);
@@ -274,6 +300,12 @@ app.get("/health", async (_req, res) => {
     uptimeSeconds: uptimeSeconds(),
     timestamp: new Date().toISOString(),
   });
+});
+
+app.get("/ready", async (_req, res) => {
+  const database = await databaseStatus(pool);
+  const ready = Boolean(database.connected && schemaReady && operationsReady);
+  res.status(ready ? 200 : 503).json({ ready, database: database.connected, schemaReady, operationsReady });
 });
 
 app.get("/api/status", async (_req, res) => {
@@ -296,11 +328,11 @@ app.get("/api/status", async (_req, res) => {
   });
 });
 
-app.get("/api/v1/status", requireApi, (_req, res) => {
+app.get("/api/v1/status", requireApi, selectAccount, (req, res) => {
   res.json({
     ok: true,
     version: VERSION,
-    whatsapp: publicWhatsAppStatus(),
+    whatsapp: publicWhatsAppStatus(req.mekAccount),
     databaseReady: schemaReady,
     timestamp: new Date().toISOString(),
   });
@@ -310,7 +342,8 @@ async function sendTextMessage(req, res) {
   if (DRY_RUN_ENABLED) {
     return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
   }
-  if (!schemaReady || !messageStore || !whatsapp) {
+  const { messageStore, manager: whatsapp, initialized, retiring } = req.mekAccount;
+  if (!initialized || retiring) {
     return res.status(503).json({ error: "MESSAGING_NOT_READY" });
   }
 
@@ -323,20 +356,28 @@ async function sendTextMessage(req, res) {
     });
   }
 
-  let phone;
+  let target;
   let requestId;
 
   try {
-    phone = normalizePhone(req.body?.phone);
     requestId = validateRequestId(req.body?.requestId);
   } catch (error) {
-    if (error.message === "INVALID_PHONE_NUMBER") {
-      return res.status(400).json({ error: "INVALID_PHONE_NUMBER" });
-    }
     return res.status(400).json({ error: "INVALID_REQUEST_ID" });
   }
 
-  const remoteJid = phoneToJid(req.body?.phone);
+  if (req.path.startsWith("/api/admin/") && typeof req.body?.conversationKey === "string") {
+    const key = req.body.conversationKey;
+    if (key.length > 150) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
+    target = await messageStore.getConversationTarget(key);
+    if (!target) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
+  } else {
+    try {
+      target = { phone: normalizePhone(req.body?.phone), remoteJid: phoneToJid(req.body?.phone) };
+    } catch {
+      return res.status(400).json({ error: "INVALID_PHONE_NUMBER" });
+    }
+  }
+  const { phone, remoteJid } = target;
   const messageId = generateMessageIDV2();
   let reservation;
 
@@ -349,13 +390,13 @@ async function sendTextMessage(req, res) {
       messageId,
     });
   } catch (error) {
-    console.error("[MESSAGING][RESERVE]", error.message);
+    console.error("[MESSAGING][RESERVE]", error.code || error.name);
     return res.status(503).json({ ok: false, requestId, error: "MESSAGE_STORE_UNAVAILABLE" });
   }
 
   if (reservation.duplicate) {
     const previous = reservation.message;
-    if (previous.phone !== phone || previous.content !== text) {
+    if (previous.phone !== phone || (!phone && previous.remote_jid !== remoteJid) || previous.content !== text) {
       return res.status(409).json({ ok: false, requestId, error: "REQUEST_ID_CONFLICT" });
     }
     return res.status(200).json({
@@ -370,15 +411,14 @@ async function sendTextMessage(req, res) {
   try {
     sendResult = await whatsapp.sendText({ remoteJid, text, messageId });
   } catch (error) {
-    console.error("[MESSAGING][SEND]", error.message);
-    try { await messageStore.markError(requestId, messageId, error); }
-    catch (storeError) { console.error("[MESSAGING][STORE_ERROR]", storeError.message); }
-    return res.status(error.code === "WHATSAPP_NOT_CONNECTED" ? 503 : 500).json({
-      ok: false,
-      requestId,
-      error: error.code || "SEND_FAILED",
-      message: error.message,
-    });
+    console.error("[MESSAGING][SEND]", error.code || error.name);
+    if (error.code === "WHATSAPP_NOT_CONNECTED") {
+      try { await messageStore.markError(requestId, messageId, error); }
+      catch (storeError) { console.error("[MESSAGING][STORE_ERROR]", storeError.code || storeError.name); }
+      return res.status(503).json({ ok: false, requestId, error: error.code });
+    }
+    await messageStore.markUnconfirmed(requestId, messageId).catch(() => {});
+    return res.status(502).json({ ok: false, requestId, error: "SEND_UNCONFIRMED" });
   }
 
   try {
@@ -394,28 +434,29 @@ async function sendTextMessage(req, res) {
       timestamp: sendResult.timestamp,
     });
   } catch (error) {
-    console.error("[MESSAGING][CONFIRM]", error.message);
+    console.error("[MESSAGING][CONFIRM]", error.code || error.name);
+    await messageStore.markUnconfirmed(requestId, messageId, true).catch(() => {});
     return res.status(503).json({
       ok: false,
       requestId,
       whatsappMessageId: sendResult.id,
-      error: "MESSAGE_STATE_UNAVAILABLE",
+      error: "SENT_BUT_PERSISTENCE_UNCONFIRMED",
     });
   }
 }
 
-app.post("/api/v1/messages/text", requireApi, sendTextMessage);
-app.post("/api/admin/messages/text", requireAdmin, sendTextMessage);
+app.post("/api/v1/messages/text", requireApi, selectAccount, sendTextMessage);
+app.post("/api/admin/messages/text", requireAdmin, selectAccount, sendTextMessage);
 
-app.get("/api/v1/messages/:requestId", requireApi, async (req, res) => {
-  if (!messageStore) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+app.get("/api/v1/messages/:requestId", requireApi, selectAccount, async (req, res) => {
+  const { messageStore } = req.mekAccount;
   const item = await messageStore.getByRequestId(String(req.params.requestId || ""));
   if (!item) return res.status(404).json({ error: "MESSAGE_NOT_FOUND" });
   res.json({ ok: true, message: item });
 });
 
-app.get("/api/v1/messages", requireApi, async (req, res) => {
-  if (!messageStore) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+app.get("/api/v1/messages", requireApi, selectAccount, async (req, res) => {
+  const { messageStore } = req.mekAccount;
 
   try {
     const items = await messageStore.list({
@@ -445,8 +486,8 @@ function conversationPage(query, defaultLimit) {
   return { limit, before };
 }
 
-app.get("/api/admin/conversations", requireAdmin, async (req, res) => {
-  if (!schemaReady || !messageStore) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+app.get("/api/admin/conversations", requireAdmin, selectAccount, async (req, res) => {
+  const { messageStore } = req.mekAccount;
   const page = conversationPage(req.query, 40);
   const search = req.query.search ?? "";
   if (!page || typeof search !== "string" || search.length > 100) {
@@ -456,39 +497,39 @@ app.get("/api/admin/conversations", requireAdmin, async (req, res) => {
   try {
     res.json(await messageStore.listConversations({ ...page, search: search.trim() }));
   } catch (error) {
-    console.error("[CONVERSATIONS][LIST]", error.message);
+    console.error("[CONVERSATIONS][LIST]", error.code || error.name);
     res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
   }
 });
 
-app.get("/api/admin/conversations/:key/messages", requireAdmin, async (req, res) => {
-  if (!schemaReady || !messageStore) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+app.get("/api/admin/conversations/:key/messages", requireAdmin, selectAccount, async (req, res) => {
+  const { messageStore } = req.mekAccount;
   const page = conversationPage(req.query, 50);
   const key = req.params.key;
-  if (!page || !/^(?:phone:[1-9]\d{9,14}|jid:[^\s/\\]{1,145})$/.test(key)) {
+  if (!page || !/^(?:phone:[1-9]\d{9,14}|chat:[1-9]\d{0,17}|jid:[^\s/\\]{1,145})$/.test(key)) {
     return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
   }
 
   try {
     const result = await messageStore.listConversationMessages(key, page);
     if (/^jid:[1-9]\d{3,29}@messenger$/.test(key)) {
-      result.messengerReplyAvailable = await messengerReplyAllowed(key.slice(4));
+      result.messengerReplyAvailable = await messengerReplyAllowed(req.mekAccount, key.slice(4));
     }
     res.json(result);
   } catch (error) {
-    console.error("[CONVERSATIONS][MESSAGES]", error.message);
+    console.error("[CONVERSATIONS][MESSAGES]", error.code || error.name);
     res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
   }
 });
 
-async function messengerReplyAllowed(remoteJid) {
+async function messengerReplyAllowed({ meta, metaEnv, messageStore }, remoteJid) {
   return !DRY_RUN_ENABLED && meta.getChannelStatus().messenger.status === "CONFIGURED" &&
-    await messageStore.hasRecentMessengerInbound(remoteJid, process.env.META_PAGE_ID);
+    await messageStore.hasRecentMessengerInbound(remoteJid, metaEnv.META_PAGE_ID);
 }
 
-app.post("/api/admin/messages/messenger", requireAdmin, async (req, res) => {
+app.post("/api/admin/messages/messenger", requireAdmin, selectAccount, async (req, res) => {
   if (DRY_RUN_ENABLED) return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
-  if (!schemaReady || !messageStore) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+  const { messageStore, meta } = req.mekAccount;
   const recipient = req.body?.recipient;
   const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
   if (typeof recipient !== "string" || !/^[1-9]\d{3,29}$/.test(recipient) || !message || [...message].length > 2000) {
@@ -503,7 +544,7 @@ app.post("/api/admin/messages/messenger", requireAdmin, async (req, res) => {
   try {
     const previous = await messageStore.getByRequestId(requestId);
     if (previous) return existingMessengerMessage(res, previous, remoteJid, message);
-    if (!await messengerReplyAllowed(remoteJid)) return res.status(409).json({ error: "MESSENGER_REPLY_UNAVAILABLE" });
+    if (!await messengerReplyAllowed(req.mekAccount, remoteJid)) return res.status(409).json({ error: "MESSENGER_REPLY_UNAVAILABLE" });
     const reservation = await messageStore.reserveOutbound({
       requestId, phone: null, remoteJid, content: message, messageId: temporaryId,
     });
@@ -512,12 +553,20 @@ app.post("/api/admin/messages/messenger", requireAdmin, async (req, res) => {
     try {
       ({ messageId } = await meta.sendMessengerText({ recipient, text: message }));
     } catch (error) {
-      if (!error.uncertain) await messageStore.markError(requestId, temporaryId, error);
+      if (error.uncertain) await messageStore.markUnconfirmed(requestId, temporaryId).catch(() => {});
+      else await messageStore.markError(requestId, temporaryId, error);
       const code = error.uncertain ? "MESSENGER_SEND_UNCONFIRMED" : "MESSENGER_SEND_FAILED";
       return res.status(502).json({ error: code, requestId });
     }
-    const record = await messageStore.markSent(requestId, temporaryId, { channel: "MESSENGER" }, messageId);
-    if (!record) throw new Error("MESSENGER_STATE_UNAVAILABLE");
+    let record;
+    try {
+      record = await messageStore.markSent(requestId, temporaryId, { channel: "MESSENGER" }, messageId);
+      if (!record) throw new Error("MESSENGER_STATE_UNAVAILABLE");
+    } catch (error) {
+      console.error("[MESSENGER][CONFIRM]", error.code || error.name);
+      await messageStore.markUnconfirmed(requestId, temporaryId, true).catch(() => {});
+      return res.status(503).json({ error: "SENT_BUT_PERSISTENCE_UNCONFIRMED", requestId });
+    }
     res.status(201).json({ ok: true, requestId, status: record.status });
   } catch (error) {
     console.error("[MESSENGER][SEND]", error.code || error.name);
@@ -532,44 +581,35 @@ function existingMessengerMessage(res, previous, remoteJid, message) {
   return res.json({ ok: previous.status !== "ERROR", duplicate: true, status: previous.status, message: previous });
 }
 
-app.get("/api/whatsapp/admin-status", requireAdmin, (_req, res) => {
-  if (!whatsapp) {
-    return res.status(503).json({ error: "WHATSAPP_NOT_READY" });
-  }
-
-  res.json(whatsapp.getAdminStatus());
+app.get("/api/whatsapp/admin-status", requireAdmin, selectAccount, (req, res) => {
+  res.json(req.mekAccount.manager.getAdminStatus());
 });
 
-app.get("/api/whatsapp/qr", requireAdmin, (_req, res) => {
-  if (!whatsapp) {
-    return res.status(503).json({ error: "WHATSAPP_NOT_READY" });
-  }
-
-  res.json(whatsapp.getQr());
+app.get("/api/whatsapp/qr", requireAdmin, sensitive("qr", 60), selectAccount, (req, res) => {
+  res.json(req.mekAccount.manager.getQr());
 });
 
-app.post("/api/whatsapp/connect", requireAdmin, async (_req, res) => {
-  if (!whatsapp) {
-    return res.status(503).json({ error: "WHATSAPP_NOT_READY" });
-  }
+app.post("/api/whatsapp/connect", requireAdmin, sensitive("connect", 12), selectAccount, async (req, res) => {
+  if (DRY_RUN_ENABLED) return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
+  const {manager: whatsapp} = req.mekAccount;
 
   try {
     res.json(await whatsapp.connect());
   } catch (error) {
-    console.error("[WHATSAPP][CONNECT]", error.message);
+    console.error("[WHATSAPP][CONNECT]", error.code || error.name);
     whatsappActionError(res, error, "WHATSAPP_CONNECT_FAILED");
   }
 });
 
-app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
-  if (!whatsapp) {
-    return res.status(503).json({ error: "WHATSAPP_NOT_READY" });
-  }
+app.post("/api/whatsapp/pairing-code", requireAdmin, sensitive("pair", 8), selectAccount, async (req, res) => {
+  if (DRY_RUN_ENABLED) return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
+  const account = req.mekAccount;
+  const {manager: whatsapp, phone: pairingPhone} = account;
 
   let phoneNumber;
   try {
     const input = req.body?.phoneNumber ?? "";
-    phoneNumber = normalizePairingPhone(input === "" && PAIRING_PHONE ? PAIRING_PHONE : input);
+    phoneNumber = normalizePairingPhone(input === "" && pairingPhone ? "+" + pairingPhone : input);
   } catch {
     return res.status(400).json({
       error: "INVALID_PHONE_NUMBER",
@@ -577,13 +617,13 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
     });
   }
 
-  if (PAIRING_PHONE && phoneNumber !== PAIRING_PHONE) {
+  if (pairingPhone && phoneNumber !== pairingPhone) {
     return res.status(409).json({
       error: "PAIRING_PHONE_MISMATCH",
-      message: "Use o número cadastrado neste serviço.",
+      message: "Use o número cadastrado nesta conta.",
     });
   }
-  if (pairingInProgress) {
+  if (account.retiring || account.pairingInProgress) {
     return res.status(409).json({ error: "PAIRING_IN_PROGRESS", message: "Já existe uma solicitação de pareamento em andamento." });
   }
   if (whatsapp.getPublicStatus().connected) {
@@ -593,11 +633,11 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
     });
   }
 
-  pairingInProgress = true;
+  account.pairingInProgress = true;
   try {
     await whatsapp.connect();
 
-    const ready = await waitForPairingReady();
+    const ready = await waitForPairingReady(whatsapp);
     if (whatsapp.getPublicStatus().connected) {
       return res.status(409).json({ error: "WHATSAPP_ALREADY_CONNECTED", message: "O WhatsApp já está conectado." });
     }
@@ -611,8 +651,6 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
 
     const code = await whatsapp.socket.requestPairingCode(phoneNumber);
 
-    console.log(`[WHATSAPP] Código de pareamento solicitado para ${phoneNumber.slice(0, 4)}******`);
-
     res.json({
       ok: true,
       code,
@@ -620,29 +658,29 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, async (req, res) => {
       expiresSoon: true,
     });
   } catch (error) {
-    console.error("[WHATSAPP][PAIRING_CODE]", error.message);
+    console.error("[WHATSAPP][PAIRING_CODE]", error.code || error.name);
     whatsappActionError(res, error, "PAIRING_CODE_FAILED");
   } finally {
-    pairingInProgress = false;
+    account.pairingInProgress = false;
   }
 });
 
-app.post("/api/whatsapp/logout", requireAdmin, async (_req, res) => {
-  if (!whatsapp) {
-    return res.status(503).json({ error: "WHATSAPP_NOT_READY" });
-  }
+app.post("/api/whatsapp/logout", requireAdmin, sensitive("logout", 6), selectAccount, async (req, res) => {
+  if (DRY_RUN_ENABLED) return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
+  const {manager: whatsapp} = req.mekAccount;
 
   try {
     res.json(await whatsapp.logoutAndClear());
   } catch (error) {
-    console.error("[WHATSAPP][LOGOUT]", error.message);
+    console.error("[WHATSAPP][LOGOUT]", error.code || error.name);
     whatsappActionError(res, error, "WHATSAPP_LOGOUT_FAILED");
   }
 });
 
+app.use("/api/admin", accountsRouter({ registry, requireAdmin, selectAccount, sensitive, ready: () => schemaReady && operationsReady }));
 app.use("/api/admin", operationsRouter({
-  requireAdmin, store: operationsStore, ready: () => operationsReady && schemaReady,
-  whatsappStatus: publicWhatsAppStatus, meta, dryRun: DRY_RUN_ENABLED,
+  requireAdmin, ready: () => operationsReady && schemaReady,
+  resolveAccount: req => registry.get(req.get("X-MEK-Account") || PRIMARY_ACCOUNT_ID), dryRun: DRY_RUN_ENABLED,
 }));
 
 app.use("/assets", express.static(fileURLToPath(new URL("./public/assets/", import.meta.url)), { index: false }));
@@ -664,7 +702,20 @@ app.use((_req, res) => {
   res.status(404).json({ error: "NOT_FOUND" });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
+app.use((error, _req, res, _next) => {
+  if (error instanceof AccountError) return res.status(error.status).json({ error: error.code, message: error.message });
+  if (error.status === 400 || error.status === 413 || error.status === 415) {
+    return res.status(error.status).json({ error: "INVALID_REQUEST_BODY" });
+  }
+  console.error("[MEK][REQUEST]", error.code || error.name);
+  res.status(503).json({ error: "SERVICE_UNAVAILABLE" });
+});
+
+app.listen(PORT, "0.0.0.0", error => {
+  if (error) {
+    console.error("[MEK][LISTEN]", error.code || error.name);
+    process.exit(1);
+  }
   console.log(`[MEK] Cloud Mobile v${VERSION} online na porta ${PORT}`);
   console.log(`[MEK] DATABASE_URL: ${pool ? "configurada" : "não configurada"}`);
   console.log(`[MEK] ADMIN_TOKEN: ${ADMIN_TOKEN ? "configurado" : "não configurado"}`);

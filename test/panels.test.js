@@ -127,6 +127,9 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
 
   try {
     await waitForHealth(baseUrl, child);
+    assert.deepEqual(await (await request("/ready")).json(), {
+      ready: true, database: true, schemaReady: true, operationsReady: true,
+    });
     const phone = "5521990000000";
     const jid = `${phone}@s.whatsapp.net`;
     const text = "Mensagem fictícia para validar o painel.";
@@ -280,6 +283,64 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       const headers = { "Content-Type": "application/json", "X-Hub-Signature-256": `sha256=${signature}` };
       assert.equal((await request("/webhooks/meta", { method: "POST", headers, body })).status, 200);
       assert.equal((await request("/webhooks/meta", { method: "POST", headers, body: body.trimEnd() + " " })).status, 403);
+    });
+
+    await t.test("segunda conta, etiquetas, IA e troca de número preservam o CRM isolado", async () => {
+      const denied = await request("/api/admin/accounts", { headers: apiHeaders });
+      assert.equal(denied.status, 401);
+      const call = async (path, method = "GET", body, selected = "primary") => {
+        const result = await request("/api/admin" + path, {
+          method, headers: { ...adminHeaders, "Content-Type": "application/json", "X-MEK-Account": selected },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return [result.status, await result.json()];
+      };
+      const [created, { account }] = await call("/accounts", "POST", { name: "MEK Operacional", phone: "+12025550111" });
+      assert.equal(created, 201);
+      assert.equal(account.status, "DRY_RUN");
+      const selection = account.id;
+      const [listed, { accounts }] = await call("/accounts");
+      assert.equal(listed, 200);
+      assert.deepEqual(accounts.map(item => item.id), ["primary", selection]);
+      const [, { labels }] = await call("/labels", "GET", undefined, selection);
+      assert.equal(labels.length, 9);
+      const [, { labels: primaryLabels }] = await call("/labels");
+      assert.ok(primaryLabels.every(label => !labels.some(other => other.id === label.id)));
+
+      const [, settings] = await call(`/accounts/${selection}/settings`, "PUT", {
+        settings: { quickReplies: ["Obrigado pelo contato"] },
+        aiProfile: { enabled: true, objective: "Suporte de teste", prompt: "Responda com clareza" },
+      });
+      assert.equal(settings.aiProfile.enabled, true);
+      const [leadStatus] = await call("/leads", "POST", {
+        phone: "+12025550112", name: "Cliente de teste", stage: "QUOTE", marketingOptIn: false,
+      }, selection);
+      assert.equal(leadStatus, 200);
+      const [{id: customerId}] = (await pool.query(
+        "SELECT id FROM mek_customers WHERE account_id=$1 AND phone=$2", [selection, "12025550112"],
+      )).rows;
+      const [forbidden] = await call(`/customers/${customerId}/labels`, "PATCH", { labelIds: [labels[0].id] });
+      assert.equal(forbidden, 404);
+      const [assigned, tag] = await call(`/customers/${customerId}/labels`, "PATCH", { labelIds: [labels[0].id] }, selection);
+      assert.equal(assigned, 200);
+      assert.deepEqual(tag.labelIds, [labels[0].id]);
+      const [{session_id: initialSession}] = (await pool.query("SELECT session_id FROM mek_accounts WHERE id=$1", [selection])).rows;
+      await pool.query("INSERT INTO mek_whatsapp_auth_creds(session_id,payload) VALUES ($1,$2)", [initialSession, "{}"]);
+      const [changed, replacement] = await call(`/accounts/${selection}/replace-number`, "POST", { phone: "+12025550114" });
+      assert.equal(changed, 200);
+      assert.equal(replacement.account.id, selection);
+      assert.equal(replacement.account.phone, "12025550114");
+      const [{session_id: newSession}] = (await pool.query("SELECT session_id FROM mek_accounts WHERE id=$1", [selection])).rows;
+      assert.notEqual(newSession, initialSession);
+      assert.equal((await pool.query("SELECT 1 FROM mek_whatsapp_auth_creds WHERE session_id=$1", [initialSession])).rowCount, 1);
+      const [, retained] = await call(`/accounts/${selection}/settings`);
+      assert.deepEqual(retained, settings);
+      const [, retainedLabels] = await call(`/customers/${customerId}/labels`, "GET", undefined, selection);
+      assert.deepEqual(retainedLabels, tag);
+      const [, primaryLeads] = await call("/leads");
+      assert.equal(primaryLeads.leads.some(lead => lead.phone === "12025550112"), false);
+      const [, secondaryLeads] = await call("/leads", "GET", undefined, selection);
+      assert.equal(secondaryLeads.leads[0].phone, "12025550112");
     });
   } catch (error) {
     if (childLogs) t.diagnostic(childLogs);

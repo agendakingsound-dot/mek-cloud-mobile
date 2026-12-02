@@ -1,4 +1,6 @@
 import pg from "pg";
+import { ensureAccountsSchema, ensureCustomerLabelsSchema } from "./accounts-store.js";
+import { ensureMessagingAccountsSchema } from "./message-store.js";
 
 const { Pool } = pg;
 
@@ -9,16 +11,21 @@ export function createPool() {
     return null;
   }
 
+  const url = new URL(databaseUrl);
+  const localFixture = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+    && url.searchParams.get("sslmode") === "disable";
+  for (const option of ["sslmode", "ssl", "uselibpqcompat"]) url.searchParams.delete(option);
   return new Pool({
-    connectionString: databaseUrl,
-    ssl: { rejectUnauthorized: false },
-    max: 5,
+    connectionString: url.href,
+    ssl: localFixture ? false : { rejectUnauthorized: true, ...(process.env.DATABASE_CA_CERT
+      ? { ca: process.env.DATABASE_CA_CERT.replace(/\\n/g, "\n") } : {}) },
+    max: Number(process.env.DATABASE_POOL_SIZE || 20),
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 8000,
   });
 }
 
-export async function ensureSchema(pool) {
+export async function ensureSchema(pool, accountOptions = {}) {
   if (!pool) {
     throw new Error("DATABASE_URL não configurada.");
   }
@@ -91,6 +98,10 @@ export async function ensureSchema(pool) {
     CREATE INDEX IF NOT EXISTS idx_mek_whatsapp_messages_direction_created
     ON mek_whatsapp_messages (direction, created_at DESC)
   `);
+
+  await ensureAccountsSchema(pool, accountOptions);
+  await ensureMessagingAccountsSchema(pool);
+  await ensureCustomerLabelsSchema(pool);
 }
 
 export async function databaseStatus(pool) {
@@ -110,7 +121,7 @@ export async function databaseStatus(pool) {
       serverTime: result.rows[0].now,
     };
   } catch (error) {
-    console.error("[DATABASE]", error.message);
+    console.error("[DATABASE]", error.code || error.name);
     return {
       connected: false,
       status: "ERROR",

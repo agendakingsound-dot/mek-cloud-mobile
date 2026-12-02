@@ -54,6 +54,33 @@
     </section>
     <p class="admin-system-notice" id="systemNotice" role="status" hidden></p>
 
+    <section class="admin-card admin-account" id="accountPanel" aria-labelledby="accountHeading" hidden>
+      <div class="admin-card-header">
+        <h2 id="accountHeading">Contas</h2>
+      </div>
+      <div class="admin-account-body">
+        <div class="admin-account-controls">
+          <label class="field">
+            <span>Conta ativa</span>
+            <select id="accountSelect" disabled></select>
+          </label>
+          <div class="admin-actions">
+            <button type="button" class="button button-secondary" id="accountNew">Nova conta</button>
+            <button type="button" class="button button-secondary" id="accountReplace" disabled>Substituir número</button>
+            <button type="button" class="button button-secondary" id="accountAi" disabled>Perfil de IA</button>
+          </div>
+        </div>
+        <dl class="admin-session-details admin-account-data" id="accountDetails" hidden>
+          <div><dt>Número associado</dt><dd id="accountPhone">—</dd></div>
+          <div><dt>Conexão</dt><dd id="accountConnection">—</dd></div>
+          <div><dt>Conversas</dt><dd id="accountChats">—</dd></div>
+          <div><dt>Clientes</dt><dd id="accountCustomers">—</dd></div>
+          <div><dt>Etiquetas</dt><dd id="accountLabels">—</dd></div>
+        </dl>
+        <p class="admin-notice" id="accountNotice" role="status" hidden></p>
+      </div>
+    </section>
+
     <div class="admin-grid">
       <section class="admin-card admin-whatsapp" aria-labelledby="whatsappHeading">
         <div class="admin-card-header">
@@ -144,6 +171,46 @@
     </div>
     <p class="admin-updated" id="lastUpdated" hidden></p>
   </main>
+
+  <dialog class="admin-dialog" id="accountDialog" aria-labelledby="accountDialogTitle">
+    <form id="accountForm">
+      <h2 id="accountDialogTitle">Nova conta</h2>
+      <p id="accountDialogHint" class="form-help" hidden></p>
+      <label class="field" id="accountNameField">
+        <span>Nome</span>
+        <input id="accountNameInput" type="text" maxlength="120" autocomplete="off" required>
+      </label>
+      <label class="field">
+        <span>Número do WhatsApp</span>
+        <input id="accountPhoneInput" type="tel" inputmode="tel" maxlength="30" placeholder="+55 (21) 99999-9999" required>
+      </label>
+      <p class="admin-notice" id="accountFormNotice" role="status" hidden></p>
+      <div class="admin-actions">
+        <button type="button" class="button button-secondary" id="accountCancel">Cancelar</button>
+        <button type="submit" class="button button-primary" id="accountSave">Salvar conta</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="admin-dialog" id="aiDialog" aria-labelledby="aiDialogTitle">
+    <form id="aiForm">
+      <h2 id="aiDialogTitle">Perfil de IA</h2>
+      <p class="form-help" id="aiAccount"></p>
+      <p class="form-help">Salve a configuração desta conta para uso quando um provedor de IA estiver conectado.</p>
+      <label class="account-check"><input type="checkbox" id="aiEnabled"> Habilitar perfil</label>
+      <label class="account-check"><input type="checkbox" id="mirrorWhatsAppLabels"> Importar etiquetas do WhatsApp quando disponíveis</label>
+      <label class="field"><span>Objetivo</span><input type="text" id="aiObjective" maxlength="1000"></label>
+      <label class="field"><span>Personalidade</span><input type="text" id="aiPersonality" maxlength="1000"></label>
+      <label class="field"><span>Prompt</span><textarea id="aiPrompt" rows="3" maxlength="8000"></textarea></label>
+      <label class="field"><span>Regras</span><textarea id="aiRules" rows="2" maxlength="4000"></textarea></label>
+      <label class="field"><span>Contexto</span><textarea id="aiContext" rows="2" maxlength="4000"></textarea></label>
+      <p class="admin-notice" id="aiNotice" role="status" hidden></p>
+      <div class="admin-actions">
+        <button type="button" class="button button-secondary" id="aiCancel">Cancelar</button>
+        <button type="submit" class="button button-primary" id="aiSave">Salvar perfil</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog class="admin-dialog" id="logoutDialog" aria-labelledby="logoutHeading" aria-describedby="logoutDescription">
     <form method="dialog">

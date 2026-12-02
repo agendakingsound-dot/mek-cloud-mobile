@@ -207,4 +207,78 @@ test("reservas e entregas mantêm o histórico consistente no PostgreSQL", {
     assert.equal(earlier.messages[0].direction, "OUTBOUND");
     assert.equal(earlier.nextBefore, null);
   });
+
+  await t.test("contas isolam IDs, histórico e recibos que chegam com os mesmos identificadores", async () => {
+    await pool.query(`INSERT INTO mek_accounts (id,name,session_id,lock_key)
+      VALUES ('secondary','Segunda conta','sessao-secundaria','lock-secundario')`);
+    const secondStore = new MessageStore(pool, { accountId: "secondary" });
+    const shared = outbound("request-reutilizado", "provider-reutilizado");
+    const primary = await store.reserveOutbound(shared);
+    const secondary = await secondStore.reserveOutbound({ ...shared, content: "Apenas na segunda conta" });
+    assert.equal(primary.duplicate, false);
+    assert.equal(secondary.duplicate, false);
+    assert.notEqual(primary.message.customer_id, secondary.message.customer_id);
+    assert.notEqual(primary.message.chat_id, secondary.message.chat_id);
+
+    await store.updateDeliveryByWhatsAppId(shared.messageId, "READ");
+    assert.equal((await store.getByRequestId(shared.requestId)).status, "READ");
+    assert.equal((await secondStore.getByRequestId(shared.requestId)).status, "PENDING");
+    assert.deepEqual(await store.listConversations({ search: "Apenas na segunda conta" }), { conversations: [], nextBefore: null });
+    const messages = await secondStore.listConversationMessages("phone:" + shared.phone);
+    assert.deepEqual(messages.messages.map(row => row.content), ["Apenas na segunda conta"]);
+  });
+
+  await t.test("um mapeamento PN/LID tardio preserva cliente, histórico e etiquetas", async () => {
+    const lid = "888700000022@lid";
+    const phone = "12025550128";
+    const pn = phone + "@s.whatsapp.net";
+    const fromLid = await store.recordInbound({ remoteJid: lid, whatsappMessageId: "canonical-lid", content: "LID original" });
+    assert.deepEqual(await store.getConversationTarget("jid:" + lid), { remoteJid: lid, phone: null });
+    const fromPn = await store.recordInbound({ remoteJid: pn, whatsappMessageId: "canonical-pn", content: "PN original" });
+    assert.notEqual(fromPn.customer_id, fromLid.customer_id);
+    const { rows: [label] } = await pool.query("SELECT id FROM mek_labels WHERE account_id='primary' LIMIT 1");
+    await pool.query("INSERT INTO mek_customer_labels VALUES ('primary',$1,$2)", [fromPn.customer_id, label.id]);
+
+    const resolved = await store.recordIdentityMapping(lid, pn);
+    assert.equal(resolved.customerId, fromLid.customer_id);
+    assert.equal(resolved.phone, phone);
+    const fromHostedLid = await store.recordInbound({
+      remoteJid: "888700000022:3@hosted.lid", whatsappMessageId: "canonical-hosted-lid", content: "LID com dispositivo",
+    });
+    assert.equal(fromHostedLid.customer_id, fromLid.customer_id);
+    const { messages } = await store.listConversationMessages("jid:" + lid);
+    assert.deepEqual(messages.map(message => message.content), ["LID original", "PN original", "LID com dispositivo"]);
+    const { conversations } = await store.listConversations({ search: phone });
+    assert.deepEqual(conversations.map(chat => [chat.key, chat.customerId]), [["phone:" + phone, fromLid.customer_id]]);
+    const { rowCount } = await pool.query("SELECT 1 FROM mek_customer_labels WHERE account_id='primary' AND customer_id=$1 AND label_id=$2",
+      [fromLid.customer_id, label.id]);
+    assert.equal(rowCount, 1);
+
+    const unrelated = await store.recordInbound({
+      remoteJid: "12025550129@s.whatsapp.net", whatsappMessageId: "other-pn", content: "Contato independente",
+    });
+    await store.recordIdentityMapping(lid, unrelated.remote_jid);
+    assert.equal((await store.getConversationTarget("jid:" + lid)).phone, phone);
+    assert.deepEqual((await store.listConversationMessages("phone:12025550129")).messages.map(message => message.content), ["Contato independente"]);
+  });
+
+  await t.test("uma reserva antiga fica sem confirmação e pode ser confirmada por recibo tardio", async () => {
+    const outgoing = outbound("pendente-abandonada", "provider-sem-retorno");
+    await store.reserveOutbound(outgoing);
+    await pool.query(`UPDATE mek_whatsapp_messages SET updated_at=now() - interval '11 minutes'
+      WHERE account_id='primary' AND request_id=$1`, [outgoing.requestId]);
+    assert.equal((await store.getByRequestId(outgoing.requestId)).status, "SEND_UNCONFIRMED");
+    const retry = await store.reserveOutbound({ ...outgoing, messageId: "nao-reenviar-reserva-antiga" });
+    assert.equal(retry.duplicate, true);
+    assert.equal(retry.message.whatsapp_message_id, outgoing.messageId);
+    assert.equal((await store.updateDeliveryByWhatsAppId(outgoing.messageId, "DELIVERED")).status, "DELIVERED");
+    assert.equal(await store.updateDeliveryByWhatsAppId(outgoing.messageId, "SENT"), null);
+
+    const accepted = outbound("resultado-pendente", "provider-aceitou");
+    await store.reserveOutbound(accepted);
+    const unconfirmed = await store.markUnconfirmed(accepted.requestId, accepted.messageId, true);
+    assert.equal(unconfirmed.error_code, "SENT_BUT_PERSISTENCE_UNCONFIRMED");
+    assert.equal((await store.markSent(accepted.requestId, accepted.messageId)).status, "SENT");
+    assert.equal((await store.getByRequestId(accepted.requestId)).error_code, null);
+  });
 });

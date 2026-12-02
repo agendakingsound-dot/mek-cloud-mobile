@@ -1,3 +1,5 @@
+import { accountHeaders, renderAccountSelect, selectAccount, selectedAccountId } from "./account-selection.js";
+
 const element = id => document.getElementById(id);
 const tokenKey = "mekAdminToken";
 const numberFormat = new Intl.NumberFormat("pt-BR");
@@ -97,6 +99,7 @@ let leadVersion = 0;
 let leadRows = [];
 let leadCursor = null;
 let searchTimer = null;
+let accounts = [];
 
 function make(tag, text, className) {
   const node = document.createElement(tag);
@@ -161,7 +164,7 @@ async function api(path, { token = accessToken, method = "GET", body } = {}) {
   try {
     response = await fetch(path, {
       method,
-      headers: { Authorization: "Bearer " + token, ...(body ? { "Content-Type": "application/json" } : {}) },
+      headers: { Authorization: "Bearer " + token, ...accountHeaders(path), ...(body ? { "Content-Type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(15000),
     });
@@ -195,9 +198,8 @@ function setBusy(button, busy, busyLabel, plainLabel) {
   button.textContent = busy ? busyLabel : plainLabel;
 }
 
-function signOut(message) {
+function resetWorkspace() {
   accessGeneration += 1;
-  accessToken = "";
   activeSection = null;
   channels = {};
   dryRun = false;
@@ -210,10 +212,12 @@ function signOut(message) {
   leadRows = [];
   leadCursor = null;
   clearTimeout(searchTimer);
-  rememberToken("");
   closeDialogs();
-  element("ops-token").value = "";
   element("ops-lead-search").value = "";
+  element("ops-lead-wrap").hidden = true;
+  element("ops-lead-more").hidden = true;
+  element("ops-campaign-detail").hidden = true;
+  element("ops-campaign-placeholder").hidden = false;
   for (const id of ["ops-channel-list", "ops-rule-overview", "ops-campaign-list", "ops-queue-list", "ops-lead-list", "ops-rule-editor"]) {
     element(id).replaceChildren();
   }
@@ -221,6 +225,16 @@ function signOut(message) {
     element("metric-" + metric).textContent = "—";
   }
   note(element("ops-global-status"));
+}
+
+function signOut(message) {
+  accessToken = "";
+  resetWorkspace();
+  rememberToken("");
+  accounts = [];
+  element("ops-account").replaceChildren();
+  element("ops-account-detail").textContent = "";
+  element("ops-token").value = "";
   note(element("ops-login-status"), message, message ? "warn" : "info");
   element("ops-sign-out").hidden = true;
   element("ops-workspace").hidden = true;
@@ -236,6 +250,10 @@ async function login(token) {
   note(element("ops-login-status"));
   try {
     await api("/api/admin/verify", { token });
+    const result = await api("/api/admin/accounts", { token });
+    accounts = result.accounts;
+    renderAccountSelect(element("ops-account"), accounts);
+    renderAccountDetail();
     accessToken = token;
     accessGeneration += 1;
     rememberToken(token);
@@ -252,6 +270,11 @@ async function login(token) {
     loginRunning = false;
     setBusy(button, false, "", "Entrar");
   }
+}
+
+function renderAccountDetail() {
+  const account = accounts.find(item => item.id === selectedAccountId());
+  element("ops-account-detail").textContent = account?.phone ? formatPhone(account.phone) : "";
 }
 
 function showSection() {
@@ -847,6 +870,14 @@ element("ops-login").addEventListener("submit", event => {
   if (token) void login(token);
 });
 element("ops-sign-out").addEventListener("click", () => signOut());
+element("ops-account").addEventListener("change", () => {
+  if (!accessToken) return;
+  selectAccount(element("ops-account").value);
+  resetWorkspace();
+  renderAccountDetail();
+  showSection();
+  if (activeSection !== "visao-geral" && activeSection !== "automacoes") void loadOverview();
+});
 element("ops-refresh").addEventListener("click", () => {
   note(element("ops-global-status"));
   if (activeSection === "visao-geral" || activeSection === "automacoes") void loadOverview({ edit: activeSection === "automacoes" });

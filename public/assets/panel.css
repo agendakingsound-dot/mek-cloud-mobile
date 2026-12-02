@@ -19,7 +19,7 @@
 [hidden] { display: none !important; }
 body { min-block-size: 100vh; margin: 0; }
 a { color: var(--panel-brand); }
-button, input, textarea { font: inherit; }
+button, input, textarea, select { font: inherit; }
 :focus-visible { outline: 3px solid #168f7b; outline-offset: 3px; }
 .skip-link { position: fixed; z-index: 10; inset: 12px auto auto 12px; padding: 12px; transform: translateY(-150%); color: var(--panel-pine); background: var(--panel-lime); }
 .skip-link:focus { transform: translateY(0); }
@@ -93,8 +93,8 @@ button, input, textarea { font: inherit; }
 .button-danger:hover:not(:disabled) { background: #fce8e2; border-color: #e7c2b7; }
 .button:disabled { opacity: .54; cursor: not-allowed; }
 .field { display: grid; gap: 7px; }
-.field label { font-size: .87rem; font-weight: 700; }
-.field :is(input, textarea) {
+.field label, .field > span { font-size: .87rem; font-weight: 700; }
+.field :is(input, textarea, select) {
   inline-size: 100%;
   min-block-size: 46px;
   padding: 11px 12px;
@@ -195,6 +195,17 @@ button, input, textarea { font: inherit; }
 .admin-dialog h2 { margin: 0; font-size: 1.22rem; }
 .admin-dialog p { margin: 10px 0 19px; color: var(--panel-muted); line-height: 1.55; }
 .admin-dialog .admin-actions { justify-content: end; }
+.admin-account { margin-block-start: 23px; }
+.admin-account-body { display: grid; gap: 13px; padding: 0 23px 23px; }
+.admin-account-controls, .account-accent { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+.admin-account-controls .field, .account-accent .field { flex: 0 1 260px; min-inline-size: 0; }
+.admin-account-data { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.account-accent { margin-block-end: 14px; }
+.account-accent .form-help { padding-block-end: 7px; overflow-wrap: anywhere; }
+#accountForm, #aiForm { display: grid; gap: 12px; }
+#accountForm p, #aiForm p { margin: 0; }
+.account-check { display: flex; align-items: center; gap: 7px; font-size: .9rem; }
+.account-check input { inline-size: 1rem; block-size: 1rem; accent-color: var(--panel-brand); }
 
 @media (max-width: 760px) {
   .topbar-inner { grid-template-columns: minmax(0, 1fr) auto; min-block-size: 64px; column-gap: 8px; }

@@ -1,28 +1,116 @@
 import crypto from "crypto";
+import { IdentityResolver, parseIdentity, PHONE_JID_PATTERN, PHONE_PATTERN } from "./identity-resolver.js";
 
 const DELIVERY_PROGRESS = ["PENDING", "SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"];
-const PHONE_PATTERN = "^[1-9][0-9]{9,14}$";
-const PHONE_JID_PATTERN = "^([1-9][0-9]{9,14})(?:_[0-9]+)?(?::[0-9]+)?@(s[.]whatsapp[.]net|c[.]us|hosted)$";
-export const CONVERSATION_ROWS = `
+export const conversationRows = accountParam => `
   WITH identity AS (
-    SELECT id, remote_jid, direction, content, message_type, status, created_at, sent_at, received_at,
+    SELECT m.id, m.account_id, m.remote_jid, m.direction, m.content, m.message_type, m.status,
+           m.created_at, m.sent_at, m.received_at, m.customer_id, m.chat_id, m.lid, c.name AS customer_name,
            COALESCE(
-             substring(remote_jid FROM '${PHONE_JID_PATTERN}'),
-             CASE WHEN remote_jid ~ '@(hosted[.])?lid$' THEN
+             c.phone,
+             CASE WHEN m.customer_id IS NULL THEN COALESCE(
+             substring(m.remote_jid FROM '${PHONE_JID_PATTERN}'),
+             CASE WHEN m.remote_jid ~ '@(hosted[.])?lid$' THEN
                COALESCE(
-                 substring(raw_payload #>> '{key,remoteJidAlt}' FROM '${PHONE_JID_PATTERN}'),
-                 CASE WHEN phone ~ '${PHONE_PATTERN}'
-                           AND phone <> substring(remote_jid FROM '^[0-9]+')
-                      THEN phone END
+                 substring(m.raw_payload #>> '{key,remoteJidAlt}' FROM '${PHONE_JID_PATTERN}'),
+                 CASE WHEN m.phone ~ '${PHONE_PATTERN}'
+                           AND m.phone <> substring(m.remote_jid FROM '^[0-9]+')
+                      THEN m.phone END
                )
-             END
+             END) END
            ) AS contact_phone
-    FROM mek_whatsapp_messages
-    WHERE remote_jid !~ '@(broadcast|newsletter)$'
+    FROM mek_whatsapp_messages m
+    LEFT JOIN mek_customers c ON (c.account_id,c.id)=(m.account_id,m.customer_id)
+    WHERE m.account_id=${accountParam} AND m.remote_jid !~ '@(broadcast|newsletter)$'
   ), chat_messages AS (
-    SELECT *, COALESCE('phone:' || contact_phone, 'jid:' || remote_jid) AS conversation_key
+    SELECT *, COALESCE('phone:' || contact_phone, 'jid:' || lid || '@lid', 'jid:' || remote_jid) AS conversation_key
     FROM identity
   )`;
+
+export async function ensureMessagingAccountsSchema(pool) {
+  const identity = new IdentityResolver(pool, "primary");
+  await identity.transaction(async client => {
+    await client.query(`
+      SELECT pg_advisory_xact_lock(hashtext('mek.messaging.schema'));
+      CREATE TABLE IF NOT EXISTS mek_customers (
+        account_id text NOT NULL REFERENCES mek_accounts(id),
+        id bigserial,
+        phone text,
+        name text NOT NULL DEFAULT '',
+        notes text NOT NULL DEFAULT '',
+        source text NOT NULL DEFAULT '',
+        merged_into bigint,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (account_id,id),
+        FOREIGN KEY (account_id,merged_into) REFERENCES mek_customers(account_id,id)
+      );
+      CREATE TABLE IF NOT EXISTS mek_customer_identities (
+        account_id text NOT NULL,
+        kind text NOT NULL CHECK (kind IN ('PN','LID','MESSENGER')),
+        value text NOT NULL,
+        customer_id bigint NOT NULL,
+        PRIMARY KEY (account_id,kind,value),
+        FOREIGN KEY (account_id,customer_id) REFERENCES mek_customers(account_id,id)
+      );
+      CREATE TABLE IF NOT EXISTS mek_chats (
+        account_id text NOT NULL REFERENCES mek_accounts(id),
+        id bigserial,
+        channel text NOT NULL,
+        remote_key text NOT NULL,
+        customer_id bigint,
+        merged_into bigint,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (account_id,id),
+        UNIQUE (account_id,channel,remote_key),
+        FOREIGN KEY (account_id,customer_id) REFERENCES mek_customers(account_id,id),
+        FOREIGN KEY (account_id,merged_into) REFERENCES mek_chats(account_id,id)
+      );
+      ALTER TABLE mek_whatsapp_messages
+        ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'primary' REFERENCES mek_accounts(id),
+        ADD COLUMN IF NOT EXISTS customer_id bigint,
+        ADD COLUMN IF NOT EXISTS chat_id bigint,
+        ADD COLUMN IF NOT EXISTS lid text;
+      CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_request
+        ON mek_whatsapp_messages(account_id,request_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_provider_id
+        ON mek_whatsapp_messages(account_id,whatsapp_message_id);
+      ALTER TABLE mek_whatsapp_messages
+        DROP CONSTRAINT IF EXISTS mek_whatsapp_messages_request_id_key,
+        DROP CONSTRAINT IF EXISTS mek_whatsapp_messages_whatsapp_message_id_key;
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='mek_whatsapp_messages'::regclass AND conname='mek_messages_account_customer') THEN
+          ALTER TABLE mek_whatsapp_messages
+            ADD CONSTRAINT mek_messages_account_customer FOREIGN KEY (account_id,customer_id) REFERENCES mek_customers(account_id,id),
+            ADD CONSTRAINT mek_messages_account_chat FOREIGN KEY (account_id,chat_id) REFERENCES mek_chats(account_id,id);
+        END IF;
+      END $$;
+      CREATE INDEX IF NOT EXISTS mek_messages_account_history ON mek_whatsapp_messages(account_id,id DESC);
+      CREATE INDEX IF NOT EXISTS mek_messages_account_chat ON mek_whatsapp_messages(account_id,chat_id,id DESC);
+    `);
+  });
+
+  // Existing rows stay in the original account and retain their message IDs and payloads.
+  const store = new MessageStore(pool);
+  let cursor = "0";
+  for (;;) {
+    const {rows} = await pool.query(`
+      SELECT id,remote_jid,phone,raw_payload FROM mek_whatsapp_messages
+      WHERE account_id='primary' AND chat_id IS NULL AND id>$1
+        AND remote_jid ~ '@(s[.]whatsapp[.]net|c[.]us|hosted|lid|hosted[.]lid|messenger|g[.]us)$'
+      ORDER BY id LIMIT 250`, [cursor]);
+    if (!rows.length) break;
+    await identity.transaction(async client => {
+      for (const row of rows) {
+        await store.linkMessageIdentityWithClient(client, row.id, row.remote_jid, {
+          phone: row.phone,
+          alternateJid: row.raw_payload?.key?.remoteJidAlt,
+          name: row.raw_payload?.pushName,
+        });
+      }
+    });
+    cursor = rows.at(-1).id;
+  }
+}
 
 export function normalizePhone(value) {
   const input = String(value || "").trim();
@@ -48,19 +136,26 @@ export function generateRequestId() {
 }
 
 export class MessageStore {
-  constructor(pool, { onInbound } = {}) {
+  constructor(pool, { accountId = "primary", onInbound } = {}) {
     this.pool = pool;
+    this.accountId = accountId;
     this.onInbound = onInbound;
+    this.identity = new IdentityResolver(pool, accountId);
   }
 
-  async reserveOutbound({ requestId, phone, remoteJid, content, messageId }) {
-    const id = requestId || generateRequestId();
+  reserveOutbound(input) {
+    return this.identity.transaction(client => this.reserveOutboundWithClient(client, input));
+  }
 
-    const inserted = await this.pool.query(
+  async reserveOutboundWithClient(client, { requestId, phone, remoteJid, content, messageId }) {
+    const id = requestId || generateRequestId();
+    await this.identity.lock(client);
+
+    const inserted = await client.query(
       `INSERT INTO mek_whatsapp_messages AS existing
-        (request_id, direction, remote_jid, phone, message_type, content, whatsapp_message_id, status, created_at, updated_at)
-       VALUES ($1, 'OUTBOUND', $2, $3, 'TEXT', $4, $5, 'PENDING', NOW(), NOW())
-       ON CONFLICT (request_id) DO UPDATE
+        (account_id,request_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status,created_at,updated_at)
+       VALUES ($6, $1, 'OUTBOUND', $2, $3, 'TEXT', $4, $5, 'PENDING', NOW(), NOW())
+       ON CONFLICT (account_id,request_id) DO UPDATE
        SET status = 'PENDING',
            whatsapp_message_id = EXCLUDED.whatsapp_message_id,
            error_code = NULL,
@@ -70,40 +165,55 @@ export class MessageStore {
          AND existing.status = 'ERROR'
          AND existing.error_code = 'WHATSAPP_NOT_CONNECTED'
          AND existing.sent_at IS NULL
-         AND existing.phone = EXCLUDED.phone
+         AND existing.remote_jid = EXCLUDED.remote_jid
+         AND existing.phone IS NOT DISTINCT FROM EXCLUDED.phone
          AND existing.content = EXCLUDED.content
        RETURNING *`,
-      [id, remoteJid, phone, content, messageId]
+      [id, remoteJid, phone, content, messageId, this.accountId]
     );
 
     if (inserted.rows[0]) {
-      return { message: inserted.rows[0], duplicate: false };
+      const linked = await this.linkMessageIdentityWithClient(client, inserted.rows[0].id, remoteJid, { phone });
+      return { message: linked ?? inserted.rows[0], duplicate: false };
     }
 
-    const existing = await this.getByRequestId(id);
+    const existing = await this.getByRequestId(id, client);
     if (!existing) throw new Error("Reserva concorrente indisponível.");
     return { message: existing, duplicate: true };
+  }
+
+  async linkMessageIdentityWithClient(client, id, remoteJid, input) {
+    const identity = await this.identity.resolve({ ...input, remoteJid }, client);
+    if (!identity.chatId) return null;
+    const {rows: [row]} = await client.query(`
+      UPDATE mek_whatsapp_messages SET customer_id=$3,chat_id=$4,lid=COALESCE($5,lid),phone=COALESCE($6,phone)
+      WHERE account_id=$1 AND id=$2 RETURNING *`,
+    [this.accountId, id, identity.customerId, identity.chatId, identity.lid, identity.phone]);
+    return row || null;
   }
 
   async markSent(requestId, whatsappMessageId, rawPayload = null, providerMessageId = null) {
     const result = await this.pool.query(
       `UPDATE mek_whatsapp_messages
-       SET status = CASE WHEN status = 'PENDING' THEN 'SENT' ELSE status END,
+       SET status = CASE WHEN status IN ('PENDING','SEND_UNCONFIRMED') THEN 'SENT' ELSE status END,
            whatsapp_message_id = COALESCE($4, whatsapp_message_id),
            raw_payload = COALESCE($3::jsonb, raw_payload),
+           error_code = CASE WHEN status='SEND_UNCONFIRMED' THEN NULL ELSE error_code END,
+           error_message = CASE WHEN status='SEND_UNCONFIRMED' THEN NULL ELSE error_message END,
            sent_at = COALESCE(sent_at, NOW()),
            updated_at = NOW()
        WHERE request_id = $1
          AND whatsapp_message_id = $2
+         AND account_id = $5
        RETURNING *`,
-      [requestId, whatsappMessageId, rawPayload ? JSON.stringify(rawPayload) : null, providerMessageId]
+      [requestId, whatsappMessageId, rawPayload ? JSON.stringify(rawPayload) : null, providerMessageId, this.accountId]
     );
     return result.rows[0] || null;
   }
 
   async markError(requestId, messageId, error) {
     const errorCode = String(error?.code || error?.name || "SEND_ERROR").slice(0, 100);
-    const errorMessage = String(error?.message || "Falha ao enviar mensagem.").slice(0, 1000);
+    const errorMessage = errorCode === "WHATSAPP_NOT_CONNECTED" ? "WhatsApp não conectado." : "Falha ao enviar mensagem.";
 
     const result = await this.pool.query(
       `UPDATE mek_whatsapp_messages
@@ -113,52 +223,78 @@ export class MessageStore {
            updated_at = NOW()
        WHERE request_id = $1
          AND whatsapp_message_id = $4
+         AND account_id = $5
          AND status = 'PENDING'
        RETURNING *`,
-      [requestId, errorCode, errorMessage, messageId]
+      [requestId, errorCode, errorMessage, messageId, this.accountId]
     );
     return result.rows[0] || null;
   }
 
-  async recordInbound({ remoteJid, phone, whatsappMessageId, messageType, content, rawPayload, occurredAt }) {
-    const result = await this.pool.query(
-      `INSERT INTO mek_whatsapp_messages
-        (direction, remote_jid, phone, whatsapp_message_id, message_type, content, status, raw_payload, received_at, created_at, updated_at)
-       VALUES ('INBOUND', $1, $2, $3, $4, $5, 'RECEIVED', $6::jsonb, COALESCE($7::timestamptz,NOW()), NOW(), NOW())
-       ON CONFLICT (whatsapp_message_id) DO NOTHING
+  async markUnconfirmed(requestId, messageId, accepted = false) {
+    const { rows: [row] } = await this.pool.query(
+      `UPDATE mek_whatsapp_messages SET status='SEND_UNCONFIRMED',error_code=$4,updated_at=now()
+       WHERE account_id=$1 AND request_id=$2 AND whatsapp_message_id=$3 AND status='PENDING'
        RETURNING *`,
-      [
-        remoteJid,
-        phone || null,
-        whatsappMessageId || null,
-        messageType || "UNKNOWN",
-        content || null,
-        JSON.stringify(rawPayload || {}),
-        occurredAt || null,
-      ]
+      [this.accountId, requestId, messageId, accepted ? "SENT_BUT_PERSISTENCE_UNCONFIRMED" : "SEND_UNCONFIRMED"],
     );
-    const record = result.rows[0] || null;
-    if (record && this.onInbound && phone && !rawPayload?.channel) {
-      try { await this.onInbound({ phone, whatsappMessageId, content, rawPayload, occurredAt: record.received_at }); }
+    return row || null;
+  }
+
+  async recordInbound({ remoteJid, phone, whatsappMessageId, messageType, content, rawPayload, occurredAt }) {
+    const record = await this.identity.transaction(async client => {
+      await this.identity.lock(client);
+      const result = await client.query(
+        `INSERT INTO mek_whatsapp_messages
+          (account_id,direction,remote_jid,phone,whatsapp_message_id,message_type,content,status,raw_payload,received_at,created_at,updated_at)
+         VALUES ($8,'INBOUND',$1,$2,$3,$4,$5,'RECEIVED',$6::jsonb,COALESCE($7::timestamptz,NOW()),NOW(),NOW())
+         ON CONFLICT (account_id,whatsapp_message_id) DO NOTHING RETURNING *`,
+        [
+          remoteJid, phone || null, whatsappMessageId || null, messageType || "UNKNOWN", content || null,
+          JSON.stringify(rawPayload || {}), occurredAt || null, this.accountId,
+        ],
+      );
+      const row = result.rows[0];
+      const identityInput = { phone, name: rawPayload?.pushName, alternateJid: rawPayload?.key?.remoteJidAlt };
+      if (row) return await this.linkMessageIdentityWithClient(client, row.id, remoteJid, identityInput) ?? row;
+      if (whatsappMessageId && (identityInput.alternateJid || phone)) {
+        const { rows: [duplicate] } = await client.query(
+          `SELECT id FROM mek_whatsapp_messages WHERE account_id=$1 AND remote_jid=$2
+           AND whatsapp_message_id=$3 AND direction='INBOUND'`,
+          [this.accountId, remoteJid, whatsappMessageId],
+        );
+        if (duplicate) await this.linkMessageIdentityWithClient(client, duplicate.id, remoteJid, identityInput);
+      }
+      return null;
+    });
+    const remote = parseIdentity(remoteJid);
+    const phoneKnown = remote?.kind === "PN" || (remote?.kind === "LID" && remote.value !== record?.phone);
+    if (phoneKnown && record?.phone && this.onInbound && !rawPayload?.channel) {
+      try { await this.onInbound({ phone: record.phone, whatsappMessageId, content, rawPayload, occurredAt: record.received_at }); }
       catch (error) { console.error("[MESSAGING][INBOUND_HOOK]", error.code || error.name); }
     }
     return record;
   }
 
+  async recordIdentityMapping(lid, pn) {
+    if (parseIdentity(lid)?.kind !== "LID" || parseIdentity(pn)?.kind !== "PN") return null;
+    return this.identity.resolve({ remoteJid: lid, alternateJid: pn, createChat: false });
+  }
+
   async hasRecentMessengerInbound(remoteJid, pageId) {
     const { rowCount } = await this.pool.query(
       `SELECT 1 FROM mek_whatsapp_messages
-       WHERE remote_jid=$1 AND direction='INBOUND' AND raw_payload->>'pageId'=$2
+       WHERE remote_jid=$1 AND direction='INBOUND' AND raw_payload->>'pageId'=$2 AND account_id=$3
          AND received_at > now() - interval '24 hours'
          AND received_at <= now() + interval '1 minute'
        LIMIT 1`,
-      [remoteJid, pageId],
+      [remoteJid, pageId, this.accountId],
     );
     return rowCount === 1;
   }
 
   async updateDeliveryByWhatsAppId(whatsappMessageId, status) {
-    if (!whatsappMessageId || !status) return null;
+    if (!whatsappMessageId || !(status === "ERROR" || DELIVERY_PROGRESS.includes(status))) return null;
 
     const result = await this.pool.query(
       `UPDATE mek_whatsapp_messages
@@ -169,21 +305,34 @@ export class MessageStore {
            error_message = CASE WHEN $2 = 'ERROR' THEN error_message ELSE NULL END,
            updated_at = NOW()
        WHERE whatsapp_message_id = $1
+         AND account_id = $4
          AND direction = 'OUTBOUND'
          AND (
-           ($2 = 'ERROR' AND status IN ('PENDING', 'SENT'))
+           ($2 = 'ERROR' AND status = 'PENDING')
            OR ($2 <> 'PENDING' AND array_position($3::text[], $2) > COALESCE(array_position($3::text[], status), 0))
          )
        RETURNING *`,
-      [whatsappMessageId, status, DELIVERY_PROGRESS]
+      [whatsappMessageId, status, DELIVERY_PROGRESS, this.accountId]
     );
     return result.rows[0] || null;
   }
 
-  async getByRequestId(requestId) {
-    const result = await this.pool.query(
-      `SELECT * FROM mek_whatsapp_messages WHERE request_id = $1 LIMIT 1`,
-      [requestId]
+  async expirePending(requestId = null, connection = this.pool) {
+    return connection.query(
+      `UPDATE mek_whatsapp_messages
+       SET status='SEND_UNCONFIRMED',error_code='SEND_UNCONFIRMED',updated_at=now()
+       WHERE account_id=$1 AND status='PENDING' AND direction='OUTBOUND'
+         AND updated_at <= now() - interval '10 minutes'
+         AND ($2::text IS NULL OR request_id=$2)`,
+      [this.accountId, requestId],
+    );
+  }
+
+  async getByRequestId(requestId, connection = this.pool) {
+    await this.expirePending(requestId, connection);
+    const result = await connection.query(
+      `SELECT * FROM mek_whatsapp_messages WHERE request_id = $1 AND account_id=$2 LIMIT 1`,
+      [requestId, this.accountId]
     );
     return result.rows[0] || null;
   }
@@ -195,9 +344,10 @@ export class MessageStore {
       `SELECT message_type, content
        FROM mek_whatsapp_messages
        WHERE whatsapp_message_id = $1
+         AND account_id = $2
          AND direction = 'OUTBOUND'
        LIMIT 1`,
-      [whatsappMessageId]
+      [whatsappMessageId, this.accountId]
     );
 
     const row = result.rows[0];
@@ -214,7 +364,7 @@ export class MessageStore {
     const phoneDigits = search.replace(/\D/g, "");
     const searchPhone = phoneDigits.length >= 3 && /^[+\d\s().-]+$/.test(search) ? phoneDigits : "";
     const result = await this.pool.query(
-      `${CONVERSATION_ROWS},
+      `${conversationRows("$5")},
        latest AS (
          SELECT conversation_key, MAX(id) AS last_id
          FROM chat_messages
@@ -223,46 +373,69 @@ export class MessageStore {
            strpos(lower(conversation_key), lower($1)) > 0
            OR ($2 <> '' AND strpos(COALESCE(contact_phone, ''), $2) > 0)
            OR strpos(lower(COALESCE(content, '')), lower($1)) > 0
+           OR strpos(lower(COALESCE(customer_name, '')), lower($1)) > 0
          )
        )
        SELECT m.conversation_key AS key, m.contact_phone AS phone, m.remote_jid AS jid,
               m.id AS "lastId", m.content AS "lastContent", m.message_type AS "lastType",
               m.direction AS "lastDirection", m.status AS "lastStatus",
-              COALESCE(m.sent_at, m.received_at, m.created_at) AS "lastAt"
+              COALESCE(m.sent_at, m.received_at, m.created_at) AS "lastAt",
+              m.customer_id AS "customerId",m.customer_name AS "customerName",m.chat_id AS "chatId"
        FROM latest
        JOIN chat_messages m ON m.id = latest.last_id
        WHERE ($3::bigint IS NULL OR latest.last_id < $3)
        ORDER BY latest.last_id DESC
        LIMIT $4`,
-      [search, searchPhone, before, limit + 1]
+      [search, searchPhone, before, limit + 1, this.accountId]
     );
-    const conversations = result.rows.slice(0, limit);
+    const conversations = result.rows.slice(0, limit).map(({ customerId, customerName, chatId, ...row }) => ({
+      ...row,
+      ...(customerId ? { customerId, customerName } : {}),
+      ...(chatId ? { chatId } : {}),
+    }));
     return { conversations, nextBefore: result.rows.length > limit ? conversations.at(-1).lastId : null };
   }
 
   async listConversationMessages(key, { before = null, limit = 50 } = {}) {
     const result = await this.pool.query(
-      `${CONVERSATION_ROWS}
+      `${conversationRows("$4")}, target AS (
+         SELECT conversation_key FROM chat_messages
+         WHERE conversation_key=$1 OR 'jid:' || remote_jid=$1 OR 'jid:' || lid || '@lid'=$1
+         ORDER BY id DESC LIMIT 1
+       )
        SELECT id, direction, content, message_type, status, created_at, sent_at, received_at
        FROM chat_messages
-       WHERE conversation_key = $1 AND ($2::bigint IS NULL OR id < $2)
+       WHERE conversation_key=(SELECT conversation_key FROM target) AND ($2::bigint IS NULL OR id < $2)
        ORDER BY id DESC
        LIMIT $3`,
-      [key, before, limit + 1]
+      [key, before, limit + 1, this.accountId]
     );
     const messages = result.rows.slice(0, limit);
     const nextBefore = result.rows.length > limit ? messages.at(-1).id : null;
     return { messages: messages.reverse(), nextBefore };
   }
 
+  async getConversationTarget(key) {
+    const {rows: [row]} = await this.pool.query(
+      `${conversationRows("$2")}
+       SELECT remote_jid,contact_phone FROM chat_messages
+       WHERE (conversation_key=$1 OR 'jid:' || remote_jid=$1 OR 'jid:' || lid || '@lid'=$1)
+       ORDER BY id DESC LIMIT 1`,
+      [key, this.accountId],
+    );
+    if (row?.contact_phone) return { phone: row.contact_phone, remoteJid: row.contact_phone + "@s.whatsapp.net" };
+    const identity = parseIdentity(row?.remote_jid);
+    return identity?.kind === "LID" ? { phone: null, remoteJid: identity.value + "@lid" } : null;
+  }
+
   async list({ phone = null, direction = null, limit = 50 } = {}) {
     const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
-    const values = [];
-    const clauses = [];
+    const values = [this.accountId];
+    const clauses = ["m.account_id = $1"];
 
     if (phone) {
       values.push(normalizePhone(phone));
-      clauses.push(`phone = $${values.length}`);
+      clauses.push(`(CASE WHEN m.customer_id IS NULL THEN m.phone ELSE c.phone END) = $${values.length}`);
     }
 
     if (direction) {
@@ -274,15 +447,17 @@ export class MessageStore {
     }
 
     values.push(safeLimit);
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
 
     const result = await this.pool.query(
-      `SELECT id, request_id, direction, phone, remote_jid, whatsapp_message_id,
-              message_type, content, status, error_code, error_message,
-              created_at, sent_at, received_at, delivered_at, read_at, updated_at
-       FROM mek_whatsapp_messages
+      `SELECT m.id, m.request_id, m.direction, (CASE WHEN m.customer_id IS NULL THEN m.phone ELSE c.phone END) AS phone,
+              m.remote_jid,m.whatsapp_message_id,m.account_id,m.customer_id,m.chat_id,m.lid,
+              m.message_type,m.content,m.status,m.error_code,m.error_message,
+              m.created_at,m.sent_at,m.received_at,m.delivered_at,m.read_at,m.updated_at
+       FROM mek_whatsapp_messages m
+       LEFT JOIN mek_customers c ON (c.account_id,c.id)=(m.account_id,m.customer_id)
        ${where}
-       ORDER BY id DESC
+       ORDER BY m.id DESC
        LIMIT $${values.length}`,
       values
     );

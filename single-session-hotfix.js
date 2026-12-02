@@ -47,6 +47,10 @@ function lockLabel(manager) {
   return `session=${manager?.authStore?.sessionId || "primary"} instance=${getInstanceId()}`;
 }
 
+function accountLockKey(manager) {
+  return manager.accountLockKey || manager.authStore.sessionId;
+}
+
 function clearRetryTimer(state) {
   if (state.retryTimer) {
     clearTimeout(state.retryTimer);
@@ -107,7 +111,7 @@ async function releaseLock(manager, { forShutdown = false } = {}) {
   try {
     const result = await client.query(
       `SELECT pg_advisory_unlock(hashtext($1), hashtext($2)) AS released`,
-      [LOCK_NAMESPACE, manager.authStore.sessionId]
+      [LOCK_NAMESPACE, accountLockKey(manager)]
     );
     console.log(
       `[SESSION-LOCK][RELEASED] ${lockLabel(manager)} released=${Boolean(result.rows?.[0]?.released)}`
@@ -165,7 +169,7 @@ async function tryAcquireLock(manager) {
       client = await manager.pool.connect();
       const result = await client.query(
         `SELECT pg_try_advisory_lock(hashtext($1), hashtext($2)) AS acquired`,
-        [LOCK_NAMESPACE, manager.authStore.sessionId]
+        [LOCK_NAMESPACE, accountLockKey(manager)]
       );
 
       const acquired = Boolean(result.rows?.[0]?.acquired);
@@ -271,6 +275,7 @@ function registerPoolShutdown(manager) {
           state.shuttingDown = true;
           clearRetryTimer(state);
           stopSocketForHandoff(item, "PROCESS_SHUTDOWN");
+          await Promise.allSettled([state.acquiring, item.connectionAttempt]);
           await releaseLock(item, { forShutdown: true });
         }
 
@@ -287,6 +292,7 @@ function registerPoolShutdown(manager) {
 WhatsAppManager.prototype.initialize = async function initializeWithSingleSessionLock() {
   registerPoolShutdown(this);
 
+  if (!await this.authStore.hasRegisteredCreds()) return this.getAdminStatus();
   const acquired = await tryAcquireLock(this);
 
   if (!acquired) {
@@ -301,7 +307,7 @@ WhatsAppManager.prototype.initialize = async function initializeWithSingleSessio
     stopSocketForHandoff(this, "SESSION_INIT_ERROR");
     await releaseLock(this);
     scheduleLockRetry(this);
-    return this.getAdminStatus();
+    throw error;
   }
 };
 
@@ -310,7 +316,7 @@ WhatsAppManager.prototype.connect = async function connectWithSingleSessionLock(
 
   const acquired = await tryAcquireLock(this);
 
-  if (!acquired) {
+  if (!acquired || getState(this).shuttingDown) {
     scheduleLockRetry(this);
     const error = new Error("A sessão WhatsApp está sendo operada por outra instância.");
     error.code = "WHATSAPP_SESSION_LOCKED";
@@ -328,6 +334,17 @@ WhatsAppManager.prototype.logoutAndClear = async function logoutWithSingleSessio
   }
 
   return originalLogout.call(this);
+};
+
+WhatsAppManager.prototype.retireConnection = async function retireWithSingleSessionLock() {
+  const state = getState(this);
+  state.shuttingDown = true;
+  clearRetryTimer(state);
+  stopSocketForHandoff(this, "ACCOUNT_NUMBER_REPLACED");
+  await Promise.allSettled([state.acquiring, this.connectionAttempt]);
+  stopSocketForHandoff(this, "ACCOUNT_NUMBER_REPLACED");
+  await releaseLock(this, { forShutdown: true });
+  poolStates.get(this.pool)?.managers.delete(this);
 };
 
 WhatsAppManager.prototype.getPublicStatus = function getPublicStatusWithSessionLock() {

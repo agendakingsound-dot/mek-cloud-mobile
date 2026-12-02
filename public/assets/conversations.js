@@ -1,5 +1,7 @@
 "use strict";
 
+import { accountHeaders, resolveSelectedAccount, selectAccount, selectedAccountId } from "./account-selection.js";
+
 const byId = (id) => document.getElementById(id);
 const ui = {
   gate: byId("conversation-gate"),
@@ -10,6 +12,10 @@ const ui = {
   signOut: byId("conversation-sign-out"),
   connection: byId("conversation-connection"),
   workspace: byId("conversation-workspace"),
+  accounts: byId("conversation-accounts"),
+  accountsStatus: byId("conversation-accounts-status"),
+  accountName: byId("conversation-account-name"),
+  backAccounts: byId("back-to-accounts"),
   search: byId("conversation-search"),
   list: byId("conversation-list"),
   listStatus: byId("conversation-list-status"),
@@ -34,6 +40,18 @@ const ui = {
   newPhone: byId("conversation-new-phone"),
   newStatus: byId("conversation-new-status"),
   newCancel: byId("conversation-new-cancel"),
+  labels: byId("conversation-labels"),
+  labelList: byId("conversation-label-list"),
+  labelEdit: byId("conversation-edit-labels"),
+  labelDialog: byId("conversation-label-dialog"),
+  labelForm: byId("conversation-label-form"),
+  labelOptions: byId("conversation-label-options"),
+  labelStatus: byId("conversation-label-status"),
+  labelCancel: byId("conversation-label-cancel"),
+  labelSave: byId("conversation-label-save"),
+  createLabel: byId("conversation-new-label-form"),
+  createLabelInput: byId("conversation-new-label"),
+  createLabelSave: byId("conversation-new-label-save"),
 };
 
 const sessionKey = "mekAdminToken";
@@ -51,6 +69,7 @@ const messageTypeLabels = {
 };
 const messageStatusLabels = {
   PENDING: "Em processamento",
+  UNCERTAIN: "Envio sem confirmação",
   SUBMITTED: "Aceita para envio",
   SENT: "Enviada",
   SERVER_ACK: "Confirmada pelo WhatsApp",
@@ -68,8 +87,12 @@ const sendErrors = {
   INVALID_MESSENGER_MESSAGE: "Escreva uma mensagem de até 2.000 caracteres para o Messenger.",
   MESSENGER_REPLY_UNAVAILABLE: "O Messenger recebe respostas por até 24 horas após a última mensagem do contato.",
   MESSENGER_SEND_UNCONFIRMED: "O Messenger ainda não confirmou o envio. Confira o histórico.",
+  SEND_UNCONFIRMED: "O envio ainda não foi confirmado. Acompanhe o histórico desta conversa.",
+  SENT_BUT_PERSISTENCE_UNCONFIRMED: "O canal aceitou a mensagem e o registro ainda aguarda confirmação.",
   MESSENGER_SEND_FAILED: "A Meta recusou o envio. Confira a conexão da Página.",
   MESSAGE_STATE_UNAVAILABLE: "A resposta do WhatsApp chegou. Aguarde a atualização do histórico para verificar o envio.",
+  SENT_BUT_PERSISTENCE_UNCONFIRMED: "O WhatsApp confirmou o envio. Aguarde a atualização do histórico.",
+  SEND_FAILED: "O WhatsApp informou uma falha no envio.",
 };
 const state = {
   token: "",
@@ -84,6 +107,9 @@ const state = {
   listLoaded: false,
   listRequest: null,
   active: null,
+  accounts: [],
+  account: null,
+  labelSaving: false,
 };
 let authAttempt = 0;
 
@@ -114,13 +140,13 @@ function make(tag, className, text = "") {
 }
 
 async function request(path, options = {}) {
-  const { token = state.token, signal, body, expire = true } = options;
+  const { token = state.token, signal, body, method = body ? "POST" : "GET", expire = true } = options;
   const session = state.session;
-  const headers = { Accept: "application/json" };
+  const headers = { Accept: "application/json", ...accountHeaders(path) };
   if (token) headers.Authorization = "Bearer " + token;
   if (body) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
-    method: body ? "POST" : "GET",
+    method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
     cache: "no-store",
@@ -139,11 +165,8 @@ async function request(path, options = {}) {
   return data;
 }
 
-function lock(message = "", focus = false) {
-  ++authAttempt;
+function clearConversationState() {
   ++state.session;
-  persistToken("");
-  state.token = "";
   state.connection = null;
   state.statusRequest?.abort();
   state.statusRequest = null;
@@ -156,10 +179,10 @@ function lock(message = "", focus = false) {
   state.conversations.clear();
   state.drafts.clear();
   clearTimeout(state.searchTimer);
+  state.searchTimer = null;
   state.search = "";
   ui.search.value = "";
   ui.draft.value = "";
-  ui.token.value = "";
   ui.newPhone.value = "";
   ui.list.replaceChildren();
   ui.messages.replaceChildren();
@@ -168,8 +191,25 @@ function lock(message = "", focus = false) {
   note(ui.listStatus);
   note(ui.threadStatus);
   note(ui.sendStatus);
-  note(ui.loginStatus, message);
   if (ui.newDialog.open) ui.newDialog.close();
+  if (ui.labelDialog.open) ui.labelDialog.close();
+  ui.labels.hidden = true;
+  ui.labelList.replaceChildren();
+  ui.emptyThread.hidden = false;
+  ui.selected.hidden = true;
+  ui.connection.hidden = true;
+}
+
+function lock(message = "", focus = false) {
+  ++authAttempt;
+  clearConversationState();
+  persistToken("");
+  state.token = "";
+  state.accounts = [];
+  state.account = null;
+  ui.accounts.replaceChildren();
+  ui.token.value = "";
+  note(ui.loginStatus, message);
   ui.gate.hidden = false;
   ui.workspace.hidden = true;
   ui.openNew.hidden = true;
@@ -186,6 +226,7 @@ async function authenticate(token, remembered = false) {
   try {
     const access = await request("/api/admin/verify", { token, expire: false });
     if (!access.ok) throw new Error("Autorização indisponível.");
+    const { accounts } = await request("/api/admin/accounts", { token, expire: false });
     if (attempt !== authAttempt) return;
     ++state.session;
     state.token = token;
@@ -194,14 +235,17 @@ async function authenticate(token, remembered = false) {
     note(ui.loginStatus);
     ui.gate.hidden = true;
     ui.workspace.hidden = false;
-    ui.workspace.dataset.view = "list";
-    ui.emptyThread.hidden = false;
-    ui.selected.hidden = true;
-    ui.openNew.hidden = false;
     ui.signOut.hidden = false;
-    resetList();
-    void refreshConnection();
-    if (!remembered) ui.search.focus();
+    state.accounts = accounts;
+    state.account = resolveSelectedAccount(accounts);
+    renderAccounts();
+    if (state.account) {
+      activateAccount(state.account, "accounts");
+      if (!remembered) ui.accounts.querySelector('[aria-pressed="true"]')?.focus();
+    } else {
+      ui.workspace.dataset.view = "accounts";
+      note(ui.accountsStatus, "Cadastre uma conta em Administração.");
+    }
   } catch (error) {
     if (attempt !== authAttempt) return;
     if (error.status === 401) persistToken("");
@@ -209,6 +253,41 @@ async function authenticate(token, remembered = false) {
   } finally {
     if (attempt === authAttempt) ui.loginButton.disabled = false;
   }
+}
+
+function renderAccounts() {
+  ui.accounts.replaceChildren(...state.accounts.map(account => {
+    const entry = make("li");
+    const button = make("button", "conversation-row");
+    const content = make("span", "conversation-row-content");
+    const number = account.phone ? formatPhone(account.phone) : "";
+    button.type = "button";
+    button.dataset.account = account.id;
+    button.setAttribute("aria-pressed", String(account.id === selectedAccountId()));
+    const status = account.connected ? "Conectado" : ({
+      DRY_RUN: "Modo de teste", ERROR: "Erro", QR: "Pareamento pendente",
+      DISCONNECTED: "Desconectado", LOGGED_OUT: "Desconectado",
+    }[account.status] || "Aguardando conexão");
+    content.append(make("span", "conversation-row-title", account.name),
+      make("span", "conversation-row-preview", [number, status].filter(Boolean).join(" · ")));
+    button.append(content);
+    entry.append(button);
+    return entry;
+  }));
+}
+
+function activateAccount(account, view = "list") {
+  clearConversationState();
+  selectAccount(account.id);
+  state.account = account;
+  ui.accountName.textContent = account.name;
+  ui.workspace.dataset.view = view;
+  ui.openNew.hidden = false;
+  note(ui.accountsStatus);
+  renderAccounts();
+  resetList();
+  void refreshConnection();
+  if (view === "list") ui.search.focus({ preventScroll: true });
 }
 
 const asDate = (input) => {
@@ -235,6 +314,7 @@ function formatPhone(phone) {
 }
 
 function titleFor(contact) {
+  if (contact.customerName) return contact.customerName;
   if (contact.phone) return formatPhone(contact.phone);
   const jid = contact.jid || contact.key.slice(4);
   const label = isMessenger(contact) ? "Messenger" : jid.endsWith("@g.us") ? "Grupo" : "Contato";
@@ -247,7 +327,8 @@ function isMessenger(contact) {
 }
 
 function replyTarget(contact) {
-  return Boolean(contact?.phone) || isMessenger(contact);
+  return Boolean(contact?.phone) || isMessenger(contact) ||
+    Boolean(contact?.customerId && /^jid:[^\s@]+@(?:hosted\.)?lid$/.test(contact.key));
 }
 
 function contentFor(content, type) {
@@ -294,7 +375,7 @@ function resetList() {
 }
 
 async function loadConversations({ more = false, quiet = false } = {}) {
-  if (!state.token || state.listRequest || (more && !state.listCursor)) return;
+  if (!state.token || !state.account || state.listRequest || (more && !state.listCursor)) return;
   const controller = new AbortController();
   state.listRequest = controller;
   const search = new URLSearchParams({ search: state.search, limit: "30" });
@@ -309,7 +390,8 @@ async function loadConversations({ more = false, quiet = false } = {}) {
     state.listLoaded = true;
     for (const item of result.conversations) {
       const previous = state.conversations.get(item.key);
-      if (!previous || previous.lastId !== item.lastId || previous.lastContent !== item.lastContent || previous.lastAt !== item.lastAt) changed = true;
+      if (!previous || previous.lastId !== item.lastId || previous.lastContent !== item.lastContent ||
+          previous.lastAt !== item.lastAt || previous.customerName !== item.customerName) changed = true;
       state.conversations.set(item.key, item);
     }
     if (changed) renderConversations();
@@ -354,17 +436,23 @@ function updateComposer() {
 function openConversation(contact, focus = "title") {
   if (state.active?.contact.key !== contact.key) {
     state.active?.request?.abort();
-    state.active = { contact, records: new Map(), cursor: null, loaded: false, request: null };
+    state.active = { contact, records: new Map(), cursor: null, loaded: false, request: null, labels: [], labelIds: [] };
     ui.messages.replaceChildren();
     ui.log.scrollTop = 0;
     ui.older.hidden = true;
     note(ui.threadStatus);
+    ui.labelList.replaceChildren();
+    if (contact.customerId) void loadCustomerLabels(state.active);
   }
   ui.workspace.dataset.view = "thread";
   ui.emptyThread.hidden = true;
   ui.selected.hidden = false;
   ui.title.textContent = titleFor(contact);
-  ui.detail.textContent = isMessenger(contact) ? "Messenger" : contact.phone ? "WhatsApp" : "Histórico em modo de consulta";
+  const channel = isMessenger(contact) ? "Messenger" : replyTarget(contact) ? "WhatsApp" : "Histórico em modo de consulta";
+  const details = [state.account?.name, channel];
+  if (contact.customerName && contact.phone) details.push(formatPhone(contact.phone));
+  ui.detail.textContent = details.filter(Boolean).join(" · ");
+  ui.labels.hidden = !contact.customerId;
   ui.composer.hidden = !replyTarget(contact);
   ui.readonly.hidden = replyTarget(contact);
   updateComposer();
@@ -372,6 +460,51 @@ function openConversation(contact, focus = "title") {
   if (focus === "draft" && replyTarget(contact) && !ui.draft.disabled) ui.draft.focus();
   else ui.title.focus({ preventScroll: true });
   if (!state.active.loaded) void loadMessages();
+}
+
+function customerLabelsPath(thread) {
+  return "/api/admin/customers/" + encodeURIComponent(thread.contact.customerId) + "/labels";
+}
+
+function renderCustomerLabels(thread) {
+  const ids = new Set(thread.labelIds.map(String));
+  ui.labelList.replaceChildren(...thread.labels
+    .filter(label => ids.has(String(label.id))).map(label => make("li", "", label.name)));
+}
+
+function labelOption(label, checked) {
+  const wrapper = make("label");
+  const check = make("input");
+  check.type = "checkbox";
+  check.value = String(label.id);
+  check.checked = checked;
+  wrapper.append(check, document.createTextNode(label.name));
+  return wrapper;
+}
+
+async function loadCustomerLabels(thread, edit = false) {
+  const revision = (thread.labelsRevision || 0) + 1;
+  thread.labelsRevision = revision;
+  try {
+    const [{ labels }, { labelIds }] = await Promise.all([
+      request("/api/admin/labels"), request(customerLabelsPath(thread)),
+    ]);
+    if (state.active !== thread || thread.labelsRevision !== revision) return;
+    thread.labels = labels;
+    thread.labelIds = labelIds;
+    renderCustomerLabels(thread);
+    if (edit) {
+      const selected = new Set(labelIds.map(String));
+      const options = labels.map(label => labelOption(label, selected.has(String(label.id))));
+      ui.labelOptions.replaceChildren(...options);
+      ui.createLabel.reset();
+      note(ui.labelStatus, labels.length ? "" : "Ainda não há etiquetas nesta conta.");
+      ui.labelSave.disabled = !labels.length;
+      if (!ui.labelDialog.open) ui.labelDialog.showModal();
+    }
+  } catch {
+    if (edit && state.active === thread) note(ui.threadStatus, "Não foi possível carregar as etiquetas.", "error");
+  }
 }
 
 function renderMessages(thread, { more = false, first = false } = {}) {
@@ -452,15 +585,15 @@ async function loadMessages({ more = false, quiet = false } = {}) {
 }
 
 async function refreshConnection() {
-  if (!state.token || state.statusRequest) return;
+  if (!state.token || !state.account || state.statusRequest) return;
   const controller = new AbortController();
   state.statusRequest = controller;
   try {
-    const data = await request("/api/status", { token: "", expire: false, signal: controller.signal });
+    const data = await request("/api/whatsapp/admin-status", { signal: controller.signal });
     if (state.statusRequest !== controller) return;
-    const connected = data.whatsapp?.connected;
+    const connected = data.connected;
     state.connection = typeof connected === "boolean" ? connected : null;
-    const text = connected ? "WhatsApp conectado" : data.whatsapp?.dryRun ? "WhatsApp em modo de teste" : "WhatsApp indisponível";
+    const text = connected ? "WhatsApp conectado" : data.dryRun ? "WhatsApp em modo de teste" : "WhatsApp indisponível";
     ui.connection.hidden = state.connection === null;
     ui.connection.dataset.state = connected ? "connected" : "unavailable";
     if (ui.connection.textContent !== text) ui.connection.textContent = text;
@@ -498,7 +631,8 @@ async function sendDraft() {
   draft.tone = "";
   updateComposer();
   try {
-    const target = messenger ? { recipient: contact.key.slice(4, -10) } : { phone: "+" + contact.phone };
+    const target = messenger ? { recipient: contact.key.slice(4, -10) }
+      : contact.phone ? { phone: "+" + contact.phone } : { conversationKey: contact.key };
     const result = await request(messenger ? "/api/admin/messages/messenger" : "/api/admin/messages/text", {
       body: { ...target, message, requestId: attempt.id },
     });
@@ -508,8 +642,9 @@ async function sendDraft() {
       const code = result.error || result.message?.error_code;
       draft.notice = sendErrors[code] || "O histórico registra uma falha neste envio.";
       draft.tone = "error";
-    } else if (status === "PENDING") {
-      draft.notice = "Envio em processamento. Confira o histórico desta conversa.";
+    } else if (["PENDING", "UNCERTAIN"].includes(status)) {
+      draft.notice = status === "PENDING" ? "Envio em processamento. Confira o histórico desta conversa."
+        : "Envio sem confirmação. Confira o histórico desta conversa.";
     } else {
       draft.text = "";
       draft.attempt = null;
@@ -554,6 +689,74 @@ ui.login.addEventListener("submit", (event) => {
   if (token) void authenticate(token);
 });
 ui.signOut.addEventListener("click", () => lock("Sessão encerrada.", true));
+ui.accounts.addEventListener("click", event => {
+  const id = event.target.closest("button[data-account]")?.dataset.account;
+  const account = state.accounts.find(item => item.id === id);
+  if (!account) return;
+  if (account.id !== state.account?.id) activateAccount(account);
+  else {
+    ui.workspace.dataset.view = "list";
+    ui.search.focus({ preventScroll: true });
+  }
+});
+ui.backAccounts.addEventListener("click", () => {
+  ui.workspace.dataset.view = "accounts";
+  ui.accounts.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+});
+ui.labelEdit.addEventListener("click", () => {
+  if (state.active?.contact.customerId) void loadCustomerLabels(state.active, true);
+});
+ui.labelCancel.addEventListener("click", () => ui.labelDialog.close());
+ui.createLabel.addEventListener("submit", async event => {
+  event.preventDefault();
+  const thread = state.active;
+  if (!thread?.contact.customerId || state.labelSaving) return;
+  const name = ui.createLabelInput.value.trim();
+  if (!name) return;
+  state.labelSaving = true;
+  ui.createLabelSave.disabled = true;
+  try {
+    const { label } = await request("/api/admin/labels", { body: { name } });
+    if (state.active !== thread || !ui.labelDialog.open) return;
+    const existing = Array.from(ui.labelOptions.querySelectorAll("input")).find(input => input.value === String(label.id));
+    if (existing) existing.checked = true;
+    else {
+      thread.labels.push(label);
+      ui.labelOptions.append(labelOption(label, true));
+    }
+    ui.createLabel.reset();
+    ui.labelSave.disabled = false;
+    note(ui.labelStatus, "Etiqueta disponível. Salve para associá-la ao cliente.", "success");
+  } catch (error) {
+    if (state.active === thread) note(ui.labelStatus, error.message || "Não foi possível criar a etiqueta.", "error");
+  } finally {
+    state.labelSaving = false;
+    ui.createLabelSave.disabled = false;
+  }
+});
+ui.labelForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const thread = state.active;
+  if (!thread?.contact.customerId || state.labelSaving) return;
+  const labelIds = [...ui.labelOptions.querySelectorAll("input:checked")].map(input => input.value);
+  thread.labelsRevision += 1;
+  state.labelSaving = true;
+  ui.labelSave.disabled = true;
+  note(ui.labelStatus);
+  try {
+    const result = await request(customerLabelsPath(thread), { method: "PATCH", body: { labelIds } });
+    if (state.active !== thread) return;
+    thread.labelIds = result.labelIds;
+    renderCustomerLabels(thread);
+    ui.labelDialog.close();
+    note(ui.threadStatus, "Etiquetas atualizadas.", "success");
+  } catch (error) {
+    if (state.active === thread) note(ui.labelStatus, error.message || "Não foi possível salvar as etiquetas.", "error");
+  } finally {
+    state.labelSaving = false;
+    ui.labelSave.disabled = false;
+  }
+});
 ui.search.addEventListener("input", () => {
   state.listRequest?.abort();
   state.listRequest = null;

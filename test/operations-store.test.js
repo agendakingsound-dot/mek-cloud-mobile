@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import pg from "pg";
+import { AccountsStore } from "../accounts-store.js";
 import { ensureSchema } from "../db.js";
+import { MessageStore } from "../message-store.js";
 import { ensureOperationsSchema, OperationsStore } from "../operations-store.js";
 
 const { Pool } = pg;
@@ -239,5 +241,49 @@ test("a operação usa dados reais e protege a fila de disparos no PostgreSQL", 
       { rule_kind: "FOLLOW_UP", status: "SKIPPED" },
       { rule_kind: "FOLLOW_UP", status: "SUBMITTED" },
     ]);
+  });
+
+  await t.test("leads, regras, filas e recibos não cruzam contas", async () => {
+    const account = await new AccountsStore(pool).create({ name: "Operação teste", phone: fixturePhone(99) });
+    const messageStore = new MessageStore(pool, { accountId: account.id });
+    const secondary = new OperationsStore(pool, { accountId: account.id, crm: messageStore.identity });
+    await secondary.initialize();
+
+    const shared = contact(90, "COMPLETED", true);
+    await store.saveLead({ ...shared, name: "Contato comercial", stage: "NEW", marketingOptIn: false, consentSource: null });
+    await secondary.saveLead({ ...shared, name: "Contato operacional" });
+    assert.equal((await store.listLeads({ search: shared.phone })).leads[0].name, "Contato comercial");
+    assert.equal((await secondary.listLeads({ search: shared.phone })).leads[0].name, "Contato operacional");
+    assert.equal(await secondary.countAudience("PAST_CUSTOMERS"), 1);
+    const { rows: customers } = await pool.query("SELECT name FROM mek_customers WHERE account_id=$1", [account.id]);
+    assert.deepEqual(customers, [{ name: "Contato operacional" }]);
+
+    assert.ok((await secondary.listRules()).every(rule => !rule.enabled));
+    await secondary.saveRule("WELCOME", { enabled: true, templateName: "secundaria", language: "pt_BR", delayMinutes: 0 });
+    assert.notEqual((await store.listRules()).find(rule => rule.kind === "WELCOME").templateName, "secundaria");
+
+    const isolated = await secondary.createCampaign({
+      name: "Agenda operacional", audience: "PAST_CUSTOMERS", templateName: "agenda_setembro", language: "pt_BR",
+    });
+    assert.equal(await store.getCampaign(isolated.id), null);
+    await assert.rejects(store.startCampaign(isolated.id, 1), { code: "CAMPAIGN_NOT_FOUND" });
+    assert.equal(await store.pauseCampaign(isolated.id), null);
+    await secondary.startCampaign(isolated.id, 1);
+    assert.deepEqual((await store.listCampaignJobs(isolated.id)).jobs, []);
+    const job = await secondary.claimJob();
+    assert.equal(job.phone, shared.phone);
+    assert.equal(await store.canSendJob(job), false);
+    await store.recordReceipt({ messageId: "with-reference", status: "READ", reference: `mek-ops-${job.id}` });
+    assert.equal((await secondary.listCampaignJobs(isolated.id)).jobs[0].status, "SENDING");
+    await secondary.settleJob(job.id, { status: "SUBMITTED", messageId: "wamid.receipt-early" });
+    await secondary.recordReceipt({ messageId: "wamid.receipt-early", status: "DELIVERED" });
+    const { rows: history } = await pool.query(
+      "SELECT account_id,status,chat_id FROM mek_whatsapp_messages WHERE whatsapp_message_id=$1", ["wamid.receipt-early"],
+    );
+    assert.equal(history.find(row => row.account_id === "primary").status, "READ");
+    const projected = history.find(row => row.account_id === account.id);
+    assert.equal(projected.status, "DELIVERED");
+    assert.ok(projected.chat_id);
+    assert.equal((await secondary.getSummary()).conversationsToday, 1);
   });
 });

@@ -1,4 +1,4 @@
-# Android On · MEK Cloud Mobile v0.4.0-alpha.5
+# Android On · MEK Cloud Mobile v0.4.0
 
 Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e API própria para integração com o MEK ERP.
 
@@ -26,12 +26,11 @@ Motor WhatsApp persistente para o ecossistema MEK, com sessão em PostgreSQL e A
 - `MEK_DRY_RUN` — use `1` para verificar o serviço e o PostgreSQL com conexão, envio e exclusão da sessão desativados.
 - `PORT` — padrão `8080`.
 
-## Trocar a conta do WhatsApp na Northflank
+## Contas MEK e substituição de número
 
-1. Configure `WHATSAPP_PHONE_NUMBER` e um novo `WHATSAPP_SESSION_ID` nas variáveis de execução do serviço. O novo identificador permite iniciar o vínculo em uma sessão vazia e preservar os registros existentes no PostgreSQL.
-2. Após implantar, consulte `GET /health` para confirmar que o banco e o esquema estão disponíveis. Em modo de teste, `GET /api/status` mostra `DRY_RUN`. Para parear, use `MEK_DRY_RUN=0`.
-3. Abra o painel MEK Cloud Mobile, autorize com o `ADMIN_TOKEN` e selecione **Gerar código de pareamento**. No Android da conta nova, abra **WhatsApp → Aparelhos conectados → Conectar um aparelho → Vincular com número de telefone** e digite o código. Em outro aparelho, também é possível usar o QR Code.
-4. Confirme o número no painel. Depois valide uma mensagem com um destinatário de teste autorizado. Use um `requestId` exclusivo e confirme a entrega no aparelho.
+Em **Administração**, adicione uma conta ou use **Substituir número** na conta selecionada. Depois faça o pareamento por QR ou código. O identificador da conta e o histórico gravado no MEK permanecem no PostgreSQL. As variáveis legadas de número e sessão são usadas no primeiro cadastro da conta principal.
+
+Na API, use `X-MEK-Account` para selecionar a conta. Sem esse cabeçalho, as rotas usam a conta principal. `GET /ready` verifica a prontidão do banco e dos esquemas. A conexão PostgreSQL verifica TLS e aceita uma CA privada em `DATABASE_CA_CERT`. Para cifrar as novas gravações das sessões, configure `WHATSAPP_SESSION_ENCRYPTION_KEY` com uma chave de 32 bytes codificada em Base64, mantida nos segredos do serviço.
 
 Execute `npm run check` para validar a sintaxe e rodar os testes. Defina `MEK_TEST_DATABASE_URL` com a conexão de um PostgreSQL de teste para incluir os cenários de concorrência e recibos.
 

@@ -100,6 +100,7 @@ function maskJid(jid) {
 }
 
 function diag(event, payload = {}) {
+  if (process.env.MEK_WA_DIAGNOSTICS !== "1") return;
   try {
     console.log(`[WA-DIAG][${event}] ${JSON.stringify(payload)}`);
   } catch {
@@ -215,7 +216,7 @@ export class WhatsAppManager {
           return stored;
         }
       } catch (error) {
-        console.error("[WHATSAPP][RETRY_STORE]", error.message);
+        console.error("[WHATSAPP][RETRY_STORE]", error.code || error.name);
       }
     }
 
@@ -260,7 +261,7 @@ export class WhatsAppManager {
         [this.authStore.sessionId, this.status, this.phone, this.displayName, this.lastConnectedAt, this.lastDisconnectReason]
       );
     } catch (error) {
-      console.error("[WHATSAPP][STATE]", error.message);
+      console.error("[WHATSAPP][STATE]", error.code || error.name);
     }
   }
 
@@ -281,7 +282,7 @@ export class WhatsAppManager {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect().catch((error) => {
-        console.error("[WHATSAPP][RECONNECT]", error.message);
+        console.error("[WHATSAPP][RECONNECT]", error.code || error.name);
         this.scheduleReconnect(10000);
       });
     }, delayMs);
@@ -349,16 +350,22 @@ export class WhatsAppManager {
         return;
       }
       try { await saveCreds(); }
-      catch (error) { console.error("[WHATSAPP][CREDS]", error.message); }
+      catch (error) { console.error("[WHATSAPP][CREDS]", error.code || error.name); }
     });
 
-    // Baileys 6.7.24 expõe especificamente este evento para mapear LID <-> número.
-    sock.ev.on("chats.phoneNumberShare", ({ lid, jid }) => {
-      diag("PN_LID_MAPPING", {
-        lid: maskJid(lid),
-        jid: maskJid(jid),
-      });
+    const saveIdentityMapping = async (lid, pn) => {
+      if (currentGeneration !== this.generation) return;
+      try { await this.messageStore?.recordIdentityMapping?.(lid, pn); }
+      catch (error) { console.error("[WHATSAPP][IDENTITY_STORE]", error.code || error.name); }
+    };
+    sock.ev.on("lid-mapping.update", ({ lid, pn }) => saveIdentityMapping(lid, pn));
+    sock.ev.on("labels.edit", label => {
+      if (currentGeneration === this.generation) void this.onLabelEvent?.({ label });
     });
+    sock.ev.on("labels.association", event => {
+      if (currentGeneration === this.generation) void this.onLabelEvent?.(event);
+    });
+    sock.ev.on("chats.phoneNumberShare", ({ lid, jid }) => saveIdentityMapping(lid, jid));
 
     sock.ev.on("connection.update", async (update) => {
       if (currentGeneration !== this.generation) return;
@@ -373,7 +380,7 @@ export class WhatsAppManager {
           await this.setStatus("QR");
           console.log("[WHATSAPP] QR Code disponível no painel.");
         } catch (error) {
-          console.error("[WHATSAPP][QR]", error.message);
+          console.error("[WHATSAPP][QR]", error.code || error.name);
           await this.setStatus("ERROR", { lastDisconnectReason: "QR_GENERATION_ERROR" });
         }
       }
@@ -415,7 +422,7 @@ export class WhatsAppManager {
           console.log("[WHATSAPP] Sessão desconectada pelo WhatsApp.");
           ++this.generation;
           try { await this.authStore.clear(); }
-          catch (error) { console.error("[WHATSAPP][CLEAR]", error.message); }
+          catch (error) { console.error("[WHATSAPP][CLEAR]", error.code || error.name); }
           this.phone = null;
           this.displayName = null;
           this.lastConnectedAt = null;
@@ -461,7 +468,7 @@ export class WhatsAppManager {
             const mapped = await sock.signalRepository?.lidMapping?.getPNForLID(remoteJid);
             phone = getAccountPhone(mapped);
           } catch (error) {
-            console.error("[WHATSAPP][INBOUND_PHONE]", error.message);
+            console.error("[WHATSAPP][INBOUND_PHONE]", error.code || error.name);
           }
         }
         if (currentGeneration !== this.generation) return;
@@ -486,7 +493,7 @@ export class WhatsAppManager {
             },
           });
         } catch (error) {
-          console.error("[WHATSAPP][INBOUND_STORE]", error.message);
+            console.error("[WHATSAPP][INBOUND_STORE]", error.code || error.name);
         }
       }
     });
@@ -512,7 +519,7 @@ export class WhatsAppManager {
         try {
           await this.messageStore.updateDeliveryByWhatsAppId(whatsappMessageId, status);
         } catch (error) {
-          console.error("[WHATSAPP][DELIVERY_STORE]", error.message);
+          console.error("[WHATSAPP][DELIVERY_STORE]", error.code || error.name);
         }
       }
     });

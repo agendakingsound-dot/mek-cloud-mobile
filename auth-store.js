@@ -3,19 +3,37 @@ import {
   initAuthCreds,
   proto,
 } from "@whiskeysockets/baileys";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+
+const envelope = "mek:v1";
 
 export class PostgresAuthStore {
-  constructor(pool, sessionId = "primary") {
+  constructor(pool, sessionId = "primary", encryptionKey = process.env.WHATSAPP_SESSION_ENCRYPTION_KEY || "") {
     this.pool = pool;
     this.sessionId = sessionId;
+    this.key = encryptionKey ? Buffer.from(encryptionKey, "base64") : null;
+    if (this.key && this.key.length !== 32) throw new Error("INVALID_SESSION_ENCRYPTION_KEY");
   }
 
   serialize(value) {
-    return JSON.stringify(value, BufferJSON.replacer);
+    const json = JSON.stringify(value, BufferJSON.replacer);
+    if (!this.key) return json;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+    cipher.setAAD(Buffer.from(this.sessionId));
+    const ciphertext = Buffer.concat([cipher.update(json, "utf8"), cipher.final()]);
+    return [envelope, iv.toString("base64"), cipher.getAuthTag().toString("base64"), ciphertext.toString("base64")].join(".");
   }
 
   deserialize(value) {
-    return JSON.parse(value, BufferJSON.reviver);
+    if (!value.startsWith(envelope + ".")) return JSON.parse(value, BufferJSON.reviver);
+    if (!this.key) throw new Error("SESSION_ENCRYPTION_KEY_REQUIRED");
+    const [, iv, tag, ciphertext] = value.split(".");
+    const decipher = createDecipheriv("aes-256-gcm", this.key, Buffer.from(iv, "base64"));
+    decipher.setAAD(Buffer.from(this.sessionId));
+    decipher.setAuthTag(Buffer.from(tag, "base64"));
+    const plain = Buffer.concat([decipher.update(Buffer.from(ciphertext, "base64")), decipher.final()]);
+    return JSON.parse(plain.toString("utf8"), BufferJSON.reviver);
   }
 
   async hasRegisteredCreds() {
@@ -30,12 +48,7 @@ export class PostgresAuthStore {
       return false;
     }
 
-    try {
-      const creds = this.deserialize(result.rows[0].payload);
-      return Boolean(creds?.registered);
-    } catch {
-      return false;
-    }
+    return Boolean(this.deserialize(result.rows[0].payload)?.registered);
   }
 
   async load() {

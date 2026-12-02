@@ -1,3 +1,5 @@
+import { accountHeaders, renderAccountSelect, selectAccount, selectedAccountId } from "./account-selection.js";
+
 const tokenKey = "mekAdminToken";
 const get = (id) => document.getElementById(id);
 const state = {
@@ -11,12 +13,17 @@ const state = {
   pairMode: null,
   code: "",
   qr: null,
+  accounts: [],
+  accountDialog: null,
+  accountAction: false,
+  aiSettings: null,
 };
 let accessRevision = 0;
 let sessionRequest = 0;
 let refreshTask = null;
 
 const dateTime = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" });
+const numberFormat = new Intl.NumberFormat("pt-BR");
 const whatsappStatuses = {
   INITIALIZING: ["Iniciando", "warn", "O serviço está inicializando."],
   CONNECTING: ["Conectando", "warn", "Conectando ao WhatsApp."],
@@ -85,7 +92,7 @@ function formattedDate(value) {
 }
 
 async function request(url, { token, method = "GET", body } = {}) {
-  const headers = { Accept: "application/json" };
+  const headers = { Accept: "application/json", ...accountHeaders(url) };
   if (token) headers.Authorization = "Bearer " + token;
   if (body) headers["Content-Type"] = "application/json";
   let response;
@@ -137,6 +144,7 @@ function renderAccess() {
   get("topbarAccess").hidden = !state.authorized;
   get("whatsappLocked").hidden = state.authorized;
   get("sessionPanel").hidden = !state.authorized;
+  get("accountPanel").hidden = !state.authorized;
   get("adminToken").disabled = !configured || state.authorizing;
   get("saveToken").disabled = !configured || state.authorizing;
   write(get("saveToken"), state.authorizing ? "Acessando…" : "Entrar no painel");
@@ -157,8 +165,9 @@ function renderPublic() {
   write(get("engineStatusDetail"), info.version ? "Versão " + info.version : "Motor de envio e recebimento");
   badge("databaseStatus", info.database?.connected ? "Conectado" : "Indisponível", info.database?.connected ? "good" : "error");
   write(get("databaseStatusDetail"), info.database?.connected ? "Histórico e dados da sessão" : "Aguarde a conexão com o banco.");
-  const [label, tone, detail] = whatsappStatuses[info.whatsapp?.status] ||
-    (info.whatsapp?.connected ? whatsappStatuses.CONNECTED : ["Indisponível", "neutral", "Atualize para consultar a sessão."]);
+  const whatsapp = state.authorized ? state.session || activeAccount() : info.whatsapp;
+  const [label, tone, detail] = whatsappStatuses[whatsapp?.status] ||
+    (whatsapp?.connected ? whatsappStatuses.CONNECTED : ["Indisponível", "neutral", "Atualize para consultar a sessão."]);
   badge("whatsappStatus", label, tone);
   write(get("whatsappStatusDetail"), detail);
   const updated = formattedDate(info.timestamp);
@@ -185,6 +194,8 @@ function renderSession() {
   if (!state.authorized) return;
   const available = Boolean(session);
   const connected = Boolean(session?.connected);
+  renderPublic();
+  renderAccountDetails();
   const pairingVisible = available && !connected && !session.dryRun && ![
     "DRY_RUN", "ACCOUNT_MISMATCH", "WAITING_LOCK", "DISCONNECTING",
   ].includes(session.status);
@@ -228,6 +239,13 @@ function endAccess(message, tone = "neutral") {
   state.authorized = false;
   state.session = null;
   state.sessionError = "";
+  state.accounts = [];
+  state.aiSettings = null;
+  for (const id of ["accountDialog", "aiDialog", "logoutDialog"]) {
+    if (get(id).open) get(id).close();
+  }
+  get("accountSelect").replaceChildren();
+  get("accountDetails").hidden = true;
   storeToken("");
   resetPairing();
   get("adminToken").value = "";
@@ -264,7 +282,10 @@ async function authorize(token) {
     state.authorizing = false;
     renderAccess();
   }
-  if (state.authorized) await refreshSession();
+  if (state.authorized) {
+    await refreshAccounts();
+    await refreshSession();
+  }
 }
 
 async function refreshPublic() {
@@ -329,6 +350,105 @@ function refresh() {
   return refreshTask;
 }
 
+function activeAccount() {
+  return state.accounts.find(account => account.id === selectedAccountId());
+}
+
+function renderAccountDetails() {
+  const account = activeAccount();
+  const updating = state.accountAction || Boolean(state.action);
+  get("accountSelect").disabled = updating || !state.accounts.length;
+  get("accountNew").disabled = updating;
+  get("accountReplace").disabled = updating || !account;
+  get("accountAi").disabled = updating || !account;
+  get("accountDetails").hidden = !account;
+  if (!account) return;
+  const sessionStatus = state.session?.status || account.status;
+  write(get("accountPhone"), formattedPhone(account.phone || state.session?.phone || state.session?.pairingPhone));
+  write(get("accountConnection"), whatsappStatuses[sessionStatus]?.[0] ||
+    (account.connected ? "Conectado" : "Desconectado"));
+  for (const [id, key] of [["accountChats", "conversations"], ["accountCustomers", "customers"], ["accountLabels", "labels"]]) {
+    const value = account.metrics?.[key];
+    write(get(id), Number.isFinite(value) ? numberFormat.format(value) : "—");
+  }
+}
+
+async function refreshAccounts() {
+  const revision = accessRevision;
+  try {
+    const { accounts } = await request("/api/admin/accounts", { token: state.token });
+    if (revision !== accessRevision || !state.authorized) return false;
+    state.accounts = accounts;
+    renderAccountSelect(get("accountSelect"), state.accounts);
+    renderAccountDetails();
+    return true;
+  } catch (error) {
+    if (revision === accessRevision && state.authorized) {
+      notice("accountNotice", actionError(error), "error");
+    }
+    return false;
+  }
+}
+
+function resetAccountSession() {
+  accessRevision += 1;
+  state.session = null;
+  state.sessionError = "";
+  get("phoneNumber").value = "";
+  get("phoneNumber").readOnly = false;
+  notice("sessionNotice", "");
+  notice("message", "");
+  resetPairing();
+  renderSession();
+}
+
+function openAccountDialog(kind) {
+  if (state.accountAction || state.action || !state.authorized) return;
+  state.accountDialog = kind;
+  get("accountForm").reset();
+  const replacing = kind === "replace";
+  get("accountNameField").hidden = replacing;
+  get("accountNameInput").required = !replacing;
+  write(get("accountDialogTitle"), replacing ? "Substituir número" : "Nova conta");
+  write(get("accountSave"), replacing ? "Substituir número" : "Salvar conta");
+  write(get("accountDialogHint"), replacing
+    ? "Será necessário parear o novo número. Os dados do CRM continuam na conta " + activeAccount().name + "."
+    : "");
+  get("accountDialogHint").hidden = !replacing;
+  notice("accountFormNotice", "");
+  get("accountDialog").showModal();
+  get(replacing ? "accountPhoneInput" : "accountNameInput").focus();
+}
+
+const aiFields = { objective: "aiObjective", personality: "aiPersonality", prompt: "aiPrompt", rules: "aiRules", context: "aiContext" };
+
+async function openAiProfile() {
+  if (state.accountAction || state.action || !activeAccount()) return;
+  const revision = accessRevision;
+  const account = activeAccount();
+  state.accountAction = true;
+  renderAccountDetails();
+  try {
+    const { settings, aiProfile } = await request("/api/admin/accounts/" + encodeURIComponent(account.id) + "/settings", {
+      token: state.token,
+    });
+    if (revision !== accessRevision) return;
+    state.aiSettings = settings || {};
+    get("aiForm").reset();
+    write(get("aiAccount"), account.name);
+    get("aiEnabled").checked = aiProfile?.enabled === true;
+    get("mirrorWhatsAppLabels").checked = settings?.mirrorWhatsAppLabels === true;
+    for (const [name, id] of Object.entries(aiFields)) get(id).value = aiProfile?.[name] || "";
+    notice("aiNotice", "");
+    get("aiDialog").showModal();
+  } catch (error) {
+    if (revision === accessRevision) notice("accountNotice", actionError(error), "error");
+  } finally {
+    state.accountAction = false;
+    renderAccountDetails();
+  }
+}
+
 async function perform(action, task) {
   if (sessionBlocked()) return;
   state.action = action;
@@ -359,7 +479,80 @@ get("signOut").addEventListener("click", () => {
   endAccess("Você saiu do painel.");
   get("adminToken").focus();
 });
-get("refreshButton").addEventListener("click", () => { void refresh(); });
+get("refreshButton").addEventListener("click", () => {
+  if (state.authorized) void refreshAccounts();
+  void refresh();
+});
+
+get("accountSelect").addEventListener("change", () => {
+  selectAccount(get("accountSelect").value);
+  resetAccountSession();
+  void refreshSession();
+});
+get("accountNew").addEventListener("click", () => openAccountDialog("create"));
+get("accountReplace").addEventListener("click", () => openAccountDialog("replace"));
+get("accountCancel").addEventListener("click", () => get("accountDialog").close());
+get("accountForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (state.accountAction || !state.authorized) return;
+  const revision = accessRevision;
+  const replacing = state.accountDialog === "replace";
+  const path = replacing ? "/api/admin/accounts/" + encodeURIComponent(selectedAccountId()) + "/replace-number" : "/api/admin/accounts";
+  const phone = get("accountPhoneInput").value.trim();
+  const body = replacing ? { phone } : { phone, name: get("accountNameInput").value.trim() };
+  state.accountAction = true;
+  get("accountSave").disabled = true;
+  get("accountCancel").disabled = true;
+  renderAccountDetails();
+  try {
+    const { account } = await request(path, { token: state.token, method: "POST", body });
+    if (revision !== accessRevision) return;
+    selectAccount(account.id);
+    if (!state.accounts.some(item => item.id === account.id)) state.accounts.push(account);
+    else state.accounts = state.accounts.map(item => item.id === account.id ? account : item);
+    renderAccountSelect(get("accountSelect"), state.accounts);
+    get("accountDialog").close();
+    resetAccountSession();
+    notice("accountNotice", replacing ? "Número substituído. Pareie o novo aparelho para conectar." : "Conta criada. Pareie o aparelho para conectar.");
+    await Promise.all([refreshAccounts(), refreshSession()]);
+  } catch (error) {
+    if (revision === accessRevision) notice("accountFormNotice", actionError(error), "error");
+  } finally {
+    state.accountAction = false;
+    get("accountSave").disabled = false;
+    get("accountCancel").disabled = false;
+    renderAccountDetails();
+  }
+});
+
+get("accountAi").addEventListener("click", () => void openAiProfile());
+get("aiCancel").addEventListener("click", () => get("aiDialog").close());
+get("aiForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (state.accountAction || !state.authorized) return;
+  const revision = accessRevision;
+  const path = "/api/admin/accounts/" + encodeURIComponent(selectedAccountId()) + "/settings";
+  const aiProfile = { enabled: get("aiEnabled").checked };
+  for (const [name, id] of Object.entries(aiFields)) aiProfile[name] = get(id).value.trim();
+  state.accountAction = true;
+  get("aiSave").disabled = true;
+  get("aiCancel").disabled = true;
+  renderAccountDetails();
+  try {
+    const settings = { ...state.aiSettings, mirrorWhatsAppLabels: get("mirrorWhatsAppLabels").checked };
+    await request(path, { token: state.token, method: "PUT", body: { settings, aiProfile } });
+    if (revision !== accessRevision) return;
+    get("aiDialog").close();
+    notice("accountNotice", "Perfil de IA salvo.");
+  } catch (error) {
+    if (revision === accessRevision) notice("aiNotice", actionError(error), "error");
+  } finally {
+    state.accountAction = false;
+    get("aiSave").disabled = false;
+    get("aiCancel").disabled = false;
+    renderAccountDetails();
+  }
+});
 
 get("pairingForm").addEventListener("submit", (event) => {
   event.preventDefault();
