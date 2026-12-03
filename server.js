@@ -247,7 +247,11 @@ function whatsappActionError(res, error, fallback) {
     MEK_DRY_RUN_BLOCKED: [409, "A ação está bloqueada enquanto MEK_DRY_RUN estiver habilitado."],
     WHATSAPP_SESSION_LOCKED: [503, "Aguarde a instância ativa liberar a sessão do WhatsApp."],
     WHATSAPP_SESSION_BUSY: [409, "Aguarde o encerramento da sessão atual."],
-    WHATSAPP_ACCOUNT_MISMATCH: [409, "A sessão pertence a outro número ou não pôde ser confirmada. Use uma nova sessão para parear o número cadastrado."],
+    WHATSAPP_ACCOUNT_MISMATCH: [409, "Vincule o número cadastrado para reconectar. Para usar outro, escolha Substituir número."],
+    WHATSAPP_ACCOUNT_UNVERIFIED: [409, "O WhatsApp ainda não confirmou o número. Tente novamente com código ou QR Code."],
+    WHATSAPP_ACCOUNT_NUMBER_IN_USE: [409, "Este número já está associado a outra conta MEK."],
+    PAIRING_NOT_READY: [503, "Tente gerar o código novamente ou use o QR Code."],
+    PAIRING_IN_PROGRESS: [409, "Já existe uma solicitação de pareamento em andamento."],
   };
   const failure = failures[error.code];
   if (failure) return res.status(failure[0]).json({ error: error.code, message: failure[1] });
@@ -258,14 +262,16 @@ async function waitForPairingReady(whatsapp, timeoutMs = 15000) {
   const started = Date.now();
 
   while (Date.now() - started < timeoutMs) {
-    if (whatsapp.status === "ACCOUNT_MISMATCH") {
-      const error = new Error("WHATSAPP_ACCOUNT_MISMATCH");
-      error.code = error.message;
-      throw error;
+    if (whatsapp.status === "PAIRING_FAILED" || whatsapp.status === "ACCOUNT_MISMATCH") {
+      const reason = whatsapp.lastDisconnectReason;
+      if (["WHATSAPP_ACCOUNT_MISMATCH", "WHATSAPP_ACCOUNT_UNVERIFIED", "WHATSAPP_ACCOUNT_NUMBER_IN_USE"].includes(reason)) {
+        throw Object.assign(new Error(reason), { code: reason });
+      }
+      return false;
     }
     if (
       whatsapp?.socket &&
-      (whatsapp?.qrDataUrl || whatsapp?.status === "QR" || whatsapp?.status === "CONNECTED")
+      (whatsapp.qrDataUrl || whatsapp.status === "CONNECTED")
     ) {
       return true;
     }
@@ -715,20 +721,38 @@ app.get("/api/whatsapp/qr", requireAdmin, sensitive("qr", 60), selectAccount, (r
 
 app.post("/api/whatsapp/connect", requireAdmin, sensitive("connect", 12), selectAccount, async (req, res) => {
   if (DRY_RUN_ENABLED) return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
-  const {manager: whatsapp} = req.mekAccount;
+  let account = req.mekAccount;
+  const reconnect = req.body?.reconnect === true;
+  const expectedPhone = (reconnect && account.phone) || account.pendingPhone || account.phone;
+  if (req.body?.phoneNumber !== undefined) {
+    let requested;
+    try { requested = normalizePairingPhone(req.body.phoneNumber); }
+    catch { return res.status(400).json({ error: "INVALID_PHONE_NUMBER" }); }
+    if (expectedPhone && requested !== expectedPhone) return wrongPairingPhone(res);
+  }
 
   try {
-    res.json(await whatsapp.connect());
+    if (reconnect) account = await registry.reconnect(account);
+    if (account) account = await registry.recoverPairing(account);
+    if (!account) return res.status(409).json({ error: "PAIRING_IN_PROGRESS" });
+    res.json(await account.manager.connect());
   } catch (error) {
     console.error("[WHATSAPP][CONNECT]", error.code || error.name);
     whatsappActionError(res, error, "WHATSAPP_CONNECT_FAILED");
   }
 });
 
+function wrongPairingPhone(res) {
+  return res.status(409).json({
+    error: "PAIRING_PHONE_MISMATCH",
+    message: "Use o número previsto para esta conta. Para associar outro número, escolha Substituir número.",
+  });
+}
+
 app.post("/api/whatsapp/pairing-code", requireAdmin, sensitive("pair", 8), selectAccount, async (req, res) => {
   if (DRY_RUN_ENABLED) return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
-  const account = req.mekAccount;
-  const {manager: whatsapp, phone: pairingPhone} = account;
+  let account = req.mekAccount;
+  const pairingPhone = account.pendingPhone || account.phone;
 
   let phoneNumber;
   try {
@@ -741,12 +765,10 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, sensitive("pair", 8), selec
     });
   }
 
-  if (pairingPhone && phoneNumber !== pairingPhone) {
-    return res.status(409).json({
-      error: "PAIRING_PHONE_MISMATCH",
-      message: "Use o número cadastrado nesta conta.",
-    });
-  }
+  if (pairingPhone && phoneNumber !== pairingPhone) return wrongPairingPhone(res);
+  account = await registry.recoverPairing(account);
+  if (!account) return res.status(409).json({ error: "PAIRING_IN_PROGRESS" });
+  const {manager: whatsapp} = account;
   if (account.retiring || account.pairingInProgress) {
     return res.status(409).json({ error: "PAIRING_IN_PROGRESS", message: "Já existe uma solicitação de pareamento em andamento." });
   }
@@ -773,7 +795,7 @@ app.post("/api/whatsapp/pairing-code", requireAdmin, sensitive("pair", 8), selec
       });
     }
 
-    const code = await whatsapp.socket.requestPairingCode(phoneNumber);
+    const code = await whatsapp.requestPairingCode(phoneNumber);
 
     res.json({
       ok: true,

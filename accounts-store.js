@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { PHONE_PATTERN } from "./identity-resolver.js";
 
 export const PRIMARY_ACCOUNT_ID = "primary";
 
@@ -7,8 +8,10 @@ const defaultLabels = [
   "Sinal pago", "Contrato fechado", "Perdido", "Cliente recorrente",
 ];
 
-const accountFields = 'id, name, phone, provider, session_id AS "sessionId", lock_key AS "lockKey"';
+const accountFields = `id, name, phone, provider,
+  session_id AS "sessionId", lock_key AS "lockKey", pending_phone AS "pendingPhone", pending_session_id AS "pendingSessionId"`;
 const profileKeys = ["prompt", "personality", "objective", "rules", "context"];
+const phonePattern = new RegExp(PHONE_PATTERN);
 
 export class AccountError extends Error {
   constructor(code, message, status = 400) {
@@ -42,6 +45,13 @@ export async function ensureAccountsSchema(pool, { legacySession = "primary", le
   await pool.query(`INSERT INTO mek_accounts(id,name,phone,session_id,lock_key)
     SELECT $1,'MEK Principal',COALESCE($2,(SELECT phone FROM mek_whatsapp_state WHERE session_id=$3 AND phone ~ '^[1-9][0-9]{9,14}$')),
       $3,$3 ON CONFLICT (id) DO NOTHING`, [PRIMARY_ACCOUNT_ID, legacyPhone, legacySession]);
+  await pool.query(`
+    SELECT pg_advisory_xact_lock(hashtext('mek_account_phone_schema'));
+    ALTER TABLE mek_accounts ADD COLUMN IF NOT EXISTS pending_phone text,
+      ADD COLUMN IF NOT EXISTS pending_session_id text;
+    CREATE UNIQUE INDEX IF NOT EXISTS mek_accounts_pending_phone ON mek_accounts(pending_phone) WHERE pending_phone IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS mek_accounts_pending_session ON mek_accounts(pending_session_id) WHERE pending_session_id IS NOT NULL;
+  `);
 }
 
 async function seedLabels(queryable, accountId) {
@@ -68,10 +78,41 @@ export async function ensureCustomerLabelsSchema(pool) {
 }
 
 function conflict(error) {
-  if (error.code === "23505" && error.constraint === "mek_accounts_phone_key") {
-    return new AccountError("NUMBER_IN_USE", "Este número já está associado a uma conta MEK.", 409);
-  }
+  if (error.code === "23505" && ["mek_accounts_phone_key", "mek_accounts_pending_phone"].includes(error.constraint)) return numberInUse();
   return error;
+}
+
+function numberInUse() {
+  return new AccountError("NUMBER_IN_USE", "Este número já está associado ou reservado por outra conta MEK.", 409);
+}
+
+function accountChanged() {
+  return new AccountError("ACCOUNT_CHANGED", "A conta foi atualizada em outra solicitação.", 409);
+}
+
+function normalizedPhone(value) {
+  const phone = typeof value === "string" ? value.trim().replace(/^\+/, "") : "";
+  if (!phonePattern.test(phone)) throw new AccountError("INVALID_PHONE_NUMBER", "Informe um número de WhatsApp válido.");
+  return phone;
+}
+
+async function lockPhone(client, phone) {
+  await client.query("SELECT pg_advisory_xact_lock(hashtext('mek_account_phone'),hashtext($1))", [phone]);
+}
+
+async function assertPhoneAvailable(client, phone, id) {
+  const {rowCount} = await client.query(`SELECT 1 FROM mek_accounts WHERE id<>$2 AND (phone=$1 OR pending_phone=$1)`, [phone, id]);
+  if (rowCount) throw numberInUse();
+}
+
+async function lockAccount(client, id) {
+  const {rows: [account]} = await client.query(`SELECT ${accountFields} FROM mek_accounts WHERE id=$1 FOR UPDATE`, [id]);
+  if (!account) throw new AccountError("ACCOUNT_NOT_FOUND", "Conta MEK não encontrada.", 404);
+  return account;
+}
+
+function samePending(account, current) {
+  return (account.pendingSessionId ?? null) === current.pendingSessionId && (account.pendingPhone ?? null) === current.pendingPhone;
 }
 
 export class AccountsStore {
@@ -91,20 +132,13 @@ export class AccountsStore {
     return account;
   }
 
-  async create({ name, phone }, initialize) {
-    const id = randomUUID();
-    const sessionId = `mek-${id}`;
+  async transact(work) {
     const client = await this.pool.connect();
     try {
-      await client.query("BEGIN");
-      const {rows: [account]} = await client.query(
-        `INSERT INTO mek_accounts(id,name,phone,session_id,lock_key) VALUES ($1,$2,$3,$4,$4) RETURNING ${accountFields}`,
-        [id, name, phone, sessionId],
-      );
-      await seedLabels(client, id);
-      await initialize?.(client, id);
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      const result = await work(client);
       await client.query("COMMIT");
-      return account;
+      return result;
     } catch (error) {
       await client.query("ROLLBACK");
       throw conflict(error);
@@ -113,16 +147,74 @@ export class AccountsStore {
     }
   }
 
-  async replaceNumber(account, phone) {
-    const {id, sessionId} = account;
-    try {
-      const {rows: [updated]} = await this.pool.query(`UPDATE mek_accounts SET phone=$2,session_id=$3,updated_at=now()
-        WHERE id=$1 AND session_id=$4 RETURNING ${accountFields}`, [id, phone, `mek-${randomUUID()}`, sessionId]);
-      if (!updated) throw new AccountError("ACCOUNT_CHANGED", "A conta foi atualizada em outra solicitação.", 409);
+  async create({ name, phone }, initialize) {
+    const id = randomUUID();
+    const sessionId = `mek-${id}`;
+    const pendingPhone = normalizedPhone(phone);
+    return this.transact(async client => {
+      await lockPhone(client, pendingPhone);
+      await assertPhoneAvailable(client, pendingPhone, id);
+      const {rows: [account]} = await client.query(`
+        INSERT INTO mek_accounts(id,name,session_id,lock_key,pending_phone,pending_session_id)
+        VALUES ($1,$2,$3,$3,$4,$3) RETURNING ${accountFields}`, [id, name, sessionId, pendingPhone]);
+      await seedLabels(client, id);
+      await initialize?.(client, id);
+      return account;
+    });
+  }
+
+  async replaceNumber(account, phone, { retrySameNumber = false } = {}) {
+    const pendingPhone = normalizedPhone(phone);
+    return this.transact(async client => {
+      await lockPhone(client, pendingPhone);
+      const current = await lockAccount(client, account.id);
+      if (current.sessionId !== account.sessionId) throw accountChanged();
+      if (current.pendingPhone === pendingPhone || (current.phone === pendingPhone && !retrySameNumber)) return current;
+      if (!samePending(account, current)) throw accountChanged();
+      await assertPhoneAvailable(client, pendingPhone, current.id);
+      const {rows: [updated]} = await client.query(`
+        UPDATE mek_accounts SET pending_phone=$2,pending_session_id=$3,updated_at=now()
+        WHERE id=$1 RETURNING ${accountFields}`, [current.id, pendingPhone, `mek-${randomUUID()}`]);
       return updated;
-    } catch (error) {
-      throw conflict(error);
-    }
+    });
+  }
+
+  async confirmNumber(accountId, effectiveSessionId, actualPhone) {
+    const phone = normalizedPhone(actualPhone);
+    if (typeof effectiveSessionId !== "string" || !effectiveSessionId) throw accountChanged();
+    return this.transact(async client => {
+      await lockPhone(client, phone);
+      const current = await lockAccount(client, accountId);
+      const pending = effectiveSessionId === current.pendingSessionId;
+      if (!pending && effectiveSessionId !== current.sessionId) throw accountChanged();
+      const expected = pending ? current.pendingPhone : current.phone;
+      if ((pending && expected !== phone) || (!pending && (expected ? expected !== phone : current.pendingPhone))) {
+        throw new AccountError("NUMBER_MISMATCH", "O aparelho conectado usa um número diferente do autorizado nesta conta MEK.", 409);
+      }
+      if (!pending && expected) return current;
+      await assertPhoneAvailable(client, phone, current.id);
+      const {rows: [confirmed]} = await client.query(`
+        UPDATE mek_accounts SET phone=$2,session_id=$3,pending_phone=NULL,pending_session_id=NULL,updated_at=now()
+        WHERE id=$1 RETURNING ${accountFields}`, [current.id, phone, effectiveSessionId]);
+      if (pending && current.sessionId !== effectiveSessionId) {
+        await client.query("DELETE FROM mek_whatsapp_auth_keys WHERE session_id=$1", [current.sessionId]);
+        await client.query("DELETE FROM mek_whatsapp_auth_creds WHERE session_id=$1", [current.sessionId]);
+      }
+      return confirmed;
+    });
+  }
+
+  async cancelReplacement(account) {
+    return this.transact(async client => {
+      const current = await lockAccount(client, account.id);
+      if (current.sessionId !== account.sessionId) throw accountChanged();
+      if (!current.pendingSessionId || current.pendingSessionId === current.sessionId) return current;
+      if (!samePending(account, current)) throw accountChanged();
+      const {rows: [cancelled]} = await client.query(`
+        UPDATE mek_accounts SET pending_phone=NULL,pending_session_id=NULL,updated_at=now()
+        WHERE id=$1 RETURNING ${accountFields}`, [current.id]);
+      return cancelled;
+    });
   }
 
   async metrics(id) {

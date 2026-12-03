@@ -67,6 +67,7 @@ function clearHeartbeat(state) {
 
 function stopSocketForHandoff(manager, reason = "SESSION_HANDOFF") {
   try { manager.clearReconnectTimer?.(); } catch {}
+  try { manager.clearPairingTimer?.(); } catch {}
   try { manager.clearQr?.(); } catch {}
 
   // Invalida listeners do socket atual antes de fechá-lo. Assim, um evento
@@ -276,6 +277,7 @@ function registerPoolShutdown(manager) {
           clearRetryTimer(state);
           stopSocketForHandoff(item, "PROCESS_SHUTDOWN");
           await Promise.allSettled([state.acquiring, item.connectionAttempt]);
+          await item.waitForConnectionTasks?.();
           await releaseLock(item, { forShutdown: true });
         }
 
@@ -343,6 +345,7 @@ WhatsAppManager.prototype.retireConnection = async function retireWithSingleSess
   stopSocketForHandoff(this, "ACCOUNT_NUMBER_REPLACED");
   await Promise.allSettled([state.acquiring, this.connectionAttempt]);
   stopSocketForHandoff(this, "ACCOUNT_NUMBER_REPLACED");
+  await this.waitForConnectionTasks?.();
   await releaseLock(this, { forShutdown: true });
   poolStates.get(this.pool)?.managers.delete(this);
 };

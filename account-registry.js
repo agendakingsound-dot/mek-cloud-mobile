@@ -8,6 +8,8 @@ import { WhatsAppManager } from "./whatsapp.js";
 import { AutomationStore } from "./automation-store.js";
 import { startAutomationWorker } from "./automation-worker.js";
 
+const managedSessionId = account => account.pendingSessionId || account.sessionId;
+
 export class AccountRegistry {
   constructor(pool, { dryRun, ready, onInbound, managerFactory } = {}) {
     this.pool = pool;
@@ -35,11 +37,11 @@ export class AccountRegistry {
       row = await this.store.get(row.id);
     }
     let context = this.entries.get(row.id);
-    if (context && context.sessionId !== row.sessionId) {
+    if (context && context.sessionId !== managedSessionId(row)) {
       row = await this.store.get(row.id);
       context = this.entries.get(row.id);
     }
-    if (context && context.sessionId !== row.sessionId) {
+    if (context && context.sessionId !== managedSessionId(row)) {
       if (!this.transitions.has(row.id)) {
         this.transitions.set(row.id, this.retire(context).finally(() => this.transitions.delete(row.id)));
       }
@@ -49,18 +51,28 @@ export class AccountRegistry {
     }
     if (!context) {
       const accountId = row.id;
+      const sessionId = managedSessionId(row);
       const metaEnv = accountId === PRIMARY_ACCOUNT_ID ? process.env : {};
       const messageStore = new MessageStore(this.pool, {
-        accountId, sessionId: row.sessionId, onInbound: event => this.onInbound?.(accountId, event),
+        accountId, sessionId, onInbound: event => this.onInbound?.(accountId, event),
       });
       const automationStore = new AutomationStore(this.pool, accountId);
       const operationsStore = new OperationsStore(this.pool, { accountId, crm: messageStore.identity, automationStore });
-      const manager = this.managerFactory(this.pool, new PostgresAuthStore(this.pool, row.sessionId), messageStore,
-        { pairingPhone: row.phone });
+      const manager = this.managerFactory(this.pool, new PostgresAuthStore(this.pool, sessionId), messageStore, {
+        pairingPhone: row.pendingPhone || row.phone,
+        pendingPairing: Boolean(row.pendingPhone),
+        onSessionConfirmed: async phone => {
+          if (context.retiring) throw new Error("A sessão de pareamento foi encerrada.");
+          if (context.phone === phone && !context.pendingPhone) return;
+          const confirmed = await this.store.confirmNumber(accountId, sessionId, phone);
+          Object.assign(context, confirmed, { sessionId });
+          manager.pairingPhone = confirmed.phone;
+        },
+      });
       manager.accountLockKey = row.lockKey;
       if (this.dryRun) manager.status = "DRY_RUN";
       context = {
-        ...row, messageStore, operationsStore, automationStore, manager, metaEnv, meta: new MetaChannels({ env: metaEnv }),
+        ...row, sessionId, messageStore, operationsStore, automationStore, manager, metaEnv, meta: new MetaChannels({ env: metaEnv }),
         initialized: Boolean(this.dryRun), initialization: null, pairingInProgress: false, retiring: false,
         whatsappStatus: () => ({
           ...manager.getPublicStatus(), ...(this.dryRun ? { dryRun: true, socketBlocked: true } : {}),
@@ -105,12 +117,35 @@ export class AccountRegistry {
 
   async replace(context, phone) {
     if (context.phone === phone) return context;
-    if (this.transitions.has(context.id) || context.retiring || context.pairingInProgress) {
-      return null;
+    return this.changePairing(context, current => this.store.replaceNumber(current, phone));
+  }
+
+  async reconnect(context) {
+    if (!context.pendingSessionId || !context.phone || context.phone === context.pendingPhone) return context;
+    return this.changePairing(context, current => this.store.cancelReplacement(current));
+  }
+
+  async recoverPairing(context) {
+    if (!context.phone || context.pendingSessionId || context.manager.lastDisconnectReason !== "WHATSAPP_ACCOUNT_MISMATCH") {
+      return context;
     }
+    return this.changePairing(context, current =>
+      this.store.replaceNumber(current, current.phone, { retrySameNumber: true }));
+  }
+
+  async changePairing(context, change) {
+    if (this.transitions.has(context.id) || context.retiring || context.pairingInProgress) return null;
+
     const transition = (async () => {
-      const updated = await this.store.replaceNumber(context, phone);
-      await this.retire(context);
+      const current = await this.store.get(context.id);
+      const updated = await change(current);
+      if (managedSessionId(updated) !== context.sessionId) {
+        await this.retire(context);
+        if (!this.dryRun && current.pendingSessionId === context.sessionId && updated.sessionId !== context.sessionId) {
+          const auth = new PostgresAuthStore(this.pool, context.sessionId);
+          await auth.clear().catch(error => console.error("[ACCOUNTS][PAIRING_CLEAR]", error.code || error.name));
+        }
+      }
       return updated;
     })();
     this.transitions.set(context.id, transition);
@@ -122,7 +157,7 @@ export class AccountRegistry {
     const status = context.whatsappStatus();
     return {
       id: context.id, name: context.name, provider: context.provider,
-      phone: context.phone || context.manager.phone || null,
+      phone: context.phone || null, pendingPhone: context.pendingPhone || null,
       status: status.status, connected: status.connected,
       isPrimary: context.id === PRIMARY_ACCOUNT_ID,
       ...(includeMetrics ? { metrics: await this.store.metrics(context.id) } : {}),

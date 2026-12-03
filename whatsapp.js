@@ -17,6 +17,10 @@ const logger = pino({ level: "silent" });
 // A versão incluída no Baileys rc14 recebe 405 antes do QR. Esta revisão foi
 // verificada com um socket sem pareamento usando a mesma versão da biblioteca.
 const VERIFIED_WEB_VERSION = [2, 3000, 1056491763];
+const PAIRING_TIMEOUT_MS = 180_000;
+const MAX_RECONNECT_ATTEMPTS = 6;
+const RECONNECT_DELAY_MS = 5_000;
+const RESTART_DELAY_MS = 250;
 
 function configuredWhatsAppWebVersion() {
   const value = process.env.WHATSAPP_WEB_VERSION?.trim();
@@ -79,6 +83,30 @@ function getAccountPhone(id) {
   const jid = jidDecode(id);
   if (!jid || !["s.whatsapp.net", "c.us", "hosted"].includes(jid.server)) return null;
   return /^\d+$/.test(jid.user) ? jid.user : null;
+}
+
+function pairingError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+// rc14 assigns the requested phone to creds.me before sending the pairing code.
+// A companion code can also set registered before the signed pairing identity arrives.
+function isCodePlaceholder(creds) {
+  return Boolean(creds.me && creds.me.name === "~" && !creds.account);
+}
+
+function hasSignedPairingIdentity(creds) {
+  return Boolean(creds.account && creds.me?.id);
+}
+
+function verifiedPhone(id) {
+  const phone = getAccountPhone(id);
+  return phone && /^[1-9]\d{9,14}$/.test(phone) ? phone : null;
+}
+
+function registeredPhone(creds) {
+  if ((!creds.registered && !hasSignedPairingIdentity(creds)) || isCodePlaceholder(creds)) return null;
+  return verifiedPhone(creds.me?.id);
 }
 
 // Mascara números/LIDs para que screenshots dos logs não exponham os identificadores completos.
@@ -189,7 +217,10 @@ function mapDeliveryStatus(status) {
 }
 
 export class WhatsAppManager {
-  constructor(pool, authStore, messageStore = null, { socketFactory = makeWASocket, pairingPhone = null } = {}) {
+  constructor(pool, authStore, messageStore = null, {
+    socketFactory = makeWASocket, pairingPhone = null, pendingPairing = false,
+    onSessionConfirmed, pairingTimeoutMs = PAIRING_TIMEOUT_MS,
+  } = {}) {
     this.pool = pool;
     this.authStore = authStore;
     this.messageStore = messageStore;
@@ -197,11 +228,22 @@ export class WhatsAppManager {
     // Em produção, preserva exatamente a fábrica padrão do Baileys.
     this.socketFactory = socketFactory;
     this.pairingPhone = pairingPhone;
+    this.pendingPairing = pendingPairing;
+    this.onSessionConfirmed = onSessionConfirmed;
+    this.pairingTimeoutMs = pairingTimeoutMs;
     this.socket = null;
+    this.socketContext = null;
+    this.attempt = null;
     this.connectionAttempt = null;
+    this.connectionTransition = null;
+    this.openConfirmation = null;
     this.logoutAttempt = null;
     this.generation = 0;
     this.reconnectTimer = null;
+    this.pairingTimer = null;
+    this.credentialWrites = Promise.resolve();
+    this.statusWrites = Promise.resolve();
+    this.pendingKeyWrites = new Set();
     this.status = "DISCONNECTED";
     this.phone = null;
     this.displayName = null;
@@ -269,7 +311,7 @@ export class WhatsAppManager {
       try {
         await this.connect();
       } catch (error) {
-        if (error.code !== "WHATSAPP_ACCOUNT_MISMATCH") throw error;
+        if (this.status !== "PAIRING_FAILED") throw error;
       }
     } else {
       await this.setStatus("DISCONNECTED");
@@ -283,8 +325,10 @@ export class WhatsAppManager {
     if (Object.prototype.hasOwnProperty.call(extra, "lastConnectedAt")) this.lastConnectedAt = extra.lastConnectedAt;
     if (Object.prototype.hasOwnProperty.call(extra, "lastDisconnectReason")) this.lastDisconnectReason = extra.lastDisconnectReason;
 
-    try {
-      await this.pool.query(
+    const values = [this.authStore.sessionId, status, this.phone, this.displayName, this.lastConnectedAt, this.lastDisconnectReason];
+    this.statusWrites = this.statusWrites.then(async () => {
+      try {
+        await this.pool.query(
         `INSERT INTO mek_whatsapp_state
           (session_id, status, phone, display_name, last_connected_at, last_disconnect_reason, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, NOW())
@@ -296,11 +340,13 @@ export class WhatsAppManager {
            last_connected_at = EXCLUDED.last_connected_at,
            last_disconnect_reason = EXCLUDED.last_disconnect_reason,
            updated_at = NOW()`,
-        [this.authStore.sessionId, this.status, this.phone, this.displayName, this.lastConnectedAt, this.lastDisconnectReason]
-      );
-    } catch (error) {
-      console.error("[WHATSAPP][STATE]", error.code || error.name);
-    }
+          values
+        );
+      } catch (error) {
+        console.error("[WHATSAPP][STATE]", error.code || error.name);
+      }
+    });
+    await this.statusWrites;
   }
 
   clearQr() {
@@ -315,15 +361,69 @@ export class WhatsAppManager {
     }
   }
 
-  scheduleReconnect(delayMs = 5000) {
+  clearPairingTimer() {
+    clearTimeout(this.pairingTimer);
+    this.pairingTimer = null;
+  }
+
+  async waitForAuthWrites() {
+    await Promise.allSettled([this.credentialWrites, ...this.pendingKeyWrites]);
+  }
+
+  async waitForConnectionTasks() {
+    await Promise.allSettled([this.connectionAttempt, this.connectionTransition, this.openConfirmation]);
+    await this.waitForAuthWrites();
+    await this.statusWrites;
+  }
+
+  trackTransition(task) {
+    const transition = task.finally(() => {
+      if (this.connectionTransition === transition) this.connectionTransition = null;
+    });
+    this.connectionTransition = transition;
+    return transition;
+  }
+
+  schedulePairingTimeout(context) {
+    this.clearPairingTimer();
+    if (!context.attempt.temporary) return;
+
+    this.pairingTimer = setTimeout(() => {
+      this.pairingTimer = null;
+      if (context.generation !== this.generation) return;
+      void this.trackTransition(this.failAttempt(context.attempt, context.generation, "WHATSAPP_PAIRING_TIMEOUT"));
+    }, Math.max(0, context.attempt.deadline - Date.now()));
+    this.pairingTimer.unref?.();
+  }
+
+  async scheduleReconnect(attempt, generation, restartRequired = false) {
+    if (attempt !== this.attempt || generation !== this.generation) return;
+    if (attempt.temporary && Date.now() >= attempt.deadline) {
+      await this.failAttempt(attempt, generation, "WHATSAPP_PAIRING_TIMEOUT");
+      return;
+    }
+    if (attempt.retries >= MAX_RECONNECT_ATTEMPTS) {
+      await this.failAttempt(attempt, generation, "WHATSAPP_RECONNECT_EXHAUSTED");
+      return;
+    }
+
+    const delay = restartRequired ? RESTART_DELAY_MS : Math.min(RECONNECT_DELAY_MS * 2 ** attempt.retries, 30_000);
+    ++attempt.retries;
     this.clearReconnectTimer();
-    this.reconnectTimer = setTimeout(() => {
+    this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
-      this.connect().catch((error) => {
+      if (attempt !== this.attempt || generation !== this.generation) return;
+      try {
+        await this.connect();
+      } catch (error) {
         console.error("[WHATSAPP][RECONNECT]", error.code || error.name);
-        this.scheduleReconnect(10000);
-      });
-    }, delayMs);
+        if (this.attempt !== attempt || this.status === "WAITING_LOCK") return;
+        const currentGeneration = this.generation;
+        await this.setStatus("RECONNECTING");
+        await this.scheduleReconnect(attempt, currentGeneration);
+      }
+    }, attempt.temporary ? Math.min(delay, Math.max(0, attempt.deadline - Date.now())) : delay);
+    this.reconnectTimer.unref?.();
   }
 
   async connect() {
@@ -332,7 +432,11 @@ export class WhatsAppManager {
       error.code = "WHATSAPP_SESSION_BUSY";
       throw error;
     }
-    if (["CONNECTING", "QR", "CONNECTED"].includes(this.status) && this.socket) {
+    await Promise.all([this.connectionTransition, this.openConfirmation]);
+    if (this.logoutAttempt) {
+      throw pairingError("WHATSAPP_SESSION_BUSY", "A sessão está sendo encerrada.");
+    }
+    if (["CONNECTING", "PAIRING", "CONNECTED"].includes(this.status) && this.socket) {
       return this.getAdminStatus();
     }
 
@@ -343,26 +447,61 @@ export class WhatsAppManager {
   }
 
   async openSocket() {
+    const continuingAttempt = this.status === "RECONNECTING" ? this.attempt : null;
     this.clearReconnectTimer();
+    this.clearPairingTimer();
     this.clearQr();
     const currentGeneration = ++this.generation;
 
     await this.setStatus("CONNECTING", { lastDisconnectReason: null });
+    if (currentGeneration !== this.generation) return this.getAdminStatus();
     const { state, saveCreds } = await this.authStore.load();
     if (currentGeneration !== this.generation) return this.getAdminStatus();
 
-    if (this.pairingPhone && state.creds.registered && getAccountPhone(state.creds.me?.id) !== this.pairingPhone) {
-      await this.setStatus("ACCOUNT_MISMATCH", { lastDisconnectReason: "WHATSAPP_ACCOUNT_MISMATCH" });
-      const error = new Error("A sessão salva pertence a outra conta ou o número não pôde ser confirmado.");
-      error.code = "WHATSAPP_ACCOUNT_MISMATCH";
-      throw error;
+    const { creds } = state;
+    const temporary = this.pendingPairing || (!creds.registered && !hasSignedPairingIdentity(creds));
+    const attempt = continuingAttempt ?? {
+      temporary, deadline: temporary ? Date.now() + this.pairingTimeoutMs : null,
+      retries: 0, requestedPhone: null, registeredPhone: temporary ? null : registeredPhone(creds),
+    };
+    this.attempt = attempt;
+    if (attempt.temporary && Date.now() >= attempt.deadline) {
+      await this.failAttempt(attempt, currentGeneration, "WHATSAPP_PAIRING_TIMEOUT");
+      return this.getAdminStatus();
     }
 
+    const storedPhone = registeredPhone(creds);
+    if (this.pairingPhone && storedPhone && storedPhone !== this.pairingPhone) {
+      await this.failAttempt(attempt, currentGeneration, "WHATSAPP_ACCOUNT_MISMATCH");
+      throw pairingError("WHATSAPP_ACCOUNT_MISMATCH", "A sessão salva pertence a outro número.");
+    }
+
+    // A stale code placeholder has no signed device identity for the login
+    // handshake. Clear it in memory so the new socket can offer a fresh QR.
+    if (attempt.temporary && isCodePlaceholder(creds)) {
+      delete creds.me;
+      delete creds.pairingCode;
+      creds.registered = false;
+    }
+
+    const writeKey = (operation) => {
+      if (currentGeneration !== this.generation) return Promise.resolve();
+      const write = Promise.resolve().then(operation);
+      this.pendingKeyWrites.add(write);
+      const forget = () => this.pendingKeyWrites.delete(write);
+      write.then(forget, forget);
+      return write;
+    };
+    const keys = {
+      ...state.keys,
+      set: (data) => writeKey(() => state.keys.set(data)),
+      clear: () => writeKey(() => state.keys.clear?.()),
+    };
     const sock = this.socketFactory({
       version: configuredWhatsAppWebVersion(),
       auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger),
+        creds,
+        keys: makeCacheableSignalKeyStore(keys, logger),
       },
       logger,
       browser: Browsers.ubuntu("Chrome"),
@@ -374,6 +513,12 @@ export class WhatsAppManager {
     });
 
     this.socket = sock;
+    const context = {
+      socket: sock, generation: currentGeneration, attempt, creds, saveCreds,
+      persistError: null, confirmationError: null, opening: false, pairingCodePending: false, qrRevision: 0,
+    };
+    this.socketContext = context;
+    this.schedulePairingTimeout(context);
 
     diag("SOCKET_CREATED", {
       sessionId: this.authStore.sessionId,
@@ -381,14 +526,11 @@ export class WhatsAppManager {
       configuredMeLid: maskJid(state?.creds?.me?.lid),
     });
 
-    sock.ev.on("creds.update", async () => {
+    sock.ev.on("creds.update", () => {
       if (currentGeneration !== this.generation) return;
-      if (this.pairingPhone && state.creds.me && getAccountPhone(state.creds.me.id) !== this.pairingPhone) {
-        this.rejectAccount(sock);
-        return;
-      }
-      try { await saveCreds(); }
-      catch (error) { console.error("[WHATSAPP][CREDS]", error.code || error.name); }
+      if (isCodePlaceholder(creds)) return;
+      if (hasSignedPairingIdentity(creds)) creds.registered = true;
+      return this.queueCredentialSave(context);
     });
 
     const saveIdentityMapping = async (lid, pn) => {
@@ -407,77 +549,44 @@ export class WhatsAppManager {
 
     sock.ev.on("connection.update", async (update) => {
       if (currentGeneration !== this.generation) return;
-      const { connection, lastDisconnect, qr } = update;
+      const { connection, lastDisconnect, qr, isNewLogin } = update;
+
+      if (connection === "close") {
+        return this.trackTransition(this.handleConnectionClose(context, lastDisconnect));
+      }
+
+      if (connection === "open" && !context.opening) {
+        context.opening = true;
+        const confirmation = this.confirmConnection(context).finally(() => {
+          if (this.openConfirmation === confirmation) this.openConfirmation = null;
+        });
+        this.openConfirmation = confirmation;
+        return confirmation;
+      }
+      if (context.opening) return;
+
+      if (isNewLogin) {
+        ++context.qrRevision;
+        this.clearQr();
+        return this.setStatus("CONNECTING");
+      }
 
       if (qr) {
+        const revision = ++context.qrRevision;
         try {
           const dataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 360, errorCorrectionLevel: "M" });
-          if (currentGeneration !== this.generation || this.status === "CONNECTED") return;
+          if (currentGeneration !== this.generation || revision !== context.qrRevision || context.opening) return;
           this.qrDataUrl = dataUrl;
           this.qrGeneratedAt = new Date().toISOString();
-          await this.setStatus("QR");
+          await this.setStatus("PAIRING");
           console.log("[WHATSAPP] QR Code disponível no painel.");
         } catch (error) {
           console.error("[WHATSAPP][QR]", error.code || error.name);
-          await this.setStatus("ERROR", { lastDisconnectReason: "QR_GENERATION_ERROR" });
+          if (currentGeneration === this.generation && !this.qrDataUrl && !context.opening) {
+            await this.trackTransition(this.failAttempt(attempt, currentGeneration, "WHATSAPP_QR_GENERATION_FAILED"));
+          }
         }
-      }
-
-      if (connection === "connecting") await this.setStatus(qr ? "QR" : "CONNECTING");
-
-      if (connection === "open") {
-        const accountPhone = getAccountPhone(sock.user?.id) ?? getAccountPhone(state.creds.me?.id);
-        if (this.pairingPhone && accountPhone !== this.pairingPhone) {
-          this.rejectAccount(sock);
-          return;
-        }
-        this.clearQr();
-        const now = new Date();
-        const displayName = sock.user?.name || null;
-        await this.setStatus("CONNECTED", { phone: accountPhone, displayName, lastConnectedAt: now, lastDisconnectReason: null });
-
-        diag("CONNECTION_OPEN", {
-          socketUserId: maskJid(sock.user?.id),
-          socketUserLid: maskJid(sock.user?.lid),
-          displayName: displayName || null,
-        });
-        console.log("[WHATSAPP] Conectado.");
-      }
-
-      if (connection === "close") {
-        this.clearQr();
-        const statusCode = extractStatusCode(lastDisconnect?.error);
-        const loggedOut = statusCode === DisconnectReason.loggedOut;
-        this.socket = null;
-
-        diag("CONNECTION_CLOSE", {
-          statusCode,
-          loggedOut,
-          error: lastDisconnect?.error?.message || null,
-        });
-
-        if (loggedOut) {
-          console.log("[WHATSAPP] Sessão desconectada pelo WhatsApp.");
-          ++this.generation;
-          try { await this.authStore.clear(); }
-          catch (error) { console.error("[WHATSAPP][CLEAR]", error.code || error.name); }
-          this.phone = null;
-          this.displayName = null;
-          this.lastConnectedAt = null;
-          await this.setStatus("LOGGED_OUT", {
-            phone: null,
-            displayName: null,
-            lastConnectedAt: null,
-            lastDisconnectReason: "LOGGED_OUT",
-          });
-          return;
-        }
-
-        const reason = statusCode ? `DISCONNECT_${statusCode}` : "CONNECTION_CLOSED";
-        await this.setStatus("RECONNECTING", { lastDisconnectReason: reason });
-        console.log("[WHATSAPP] Conexão fechada. Tentando reconectar...");
-        this.scheduleReconnect(5000);
-      }
+      } else if (connection === "connecting" && !this.qrDataUrl) await this.setStatus("CONNECTING");
     });
 
     sock.ev.on("messages.upsert", async ({ messages, type, requestId }) => {
@@ -595,18 +704,187 @@ export class WhatsAppManager {
     return this.getAdminStatus();
   }
 
-  rejectAccount(sock) {
-    ++this.generation;
-    this.socket = null;
-    this.clearQr();
-    this.clearReconnectTimer();
-    void this.setStatus("ACCOUNT_MISMATCH", {
-      phone: null,
-      displayName: null,
-      lastConnectedAt: null,
-      lastDisconnectReason: "WHATSAPP_ACCOUNT_MISMATCH",
+  queueCredentialSave(context) {
+    const { creds, attempt } = context;
+    this.credentialWrites = this.credentialWrites.then(async () => {
+      if (isCodePlaceholder(creds)) return;
+      const candidate = registeredPhone(creds);
+      const existing = this.pairingPhone || attempt.registeredPhone;
+      if (!attempt.temporary && existing && candidate && candidate !== existing) return;
+
+      try {
+        await context.saveCreds();
+        context.persistError = null;
+      } catch (error) {
+        context.persistError = error;
+        console.error("[WHATSAPP][CREDS]", error.code || error.name);
+      }
     });
-    sock.end?.(new Error("WHATSAPP_ACCOUNT_MISMATCH"));
+    return this.credentialWrites;
+  }
+
+  async requestPairingCode(phoneNumber) {
+    if (typeof phoneNumber !== "string" || !/^[1-9]\d{9,14}$/.test(phoneNumber)) {
+      throw pairingError("INVALID_PHONE_NUMBER", "Informe o número completo com DDI.");
+    }
+    if (this.pairingPhone && phoneNumber !== this.pairingPhone) {
+      throw pairingError("PAIRING_PHONE_MISMATCH", "Use o número de pareamento desta conta.");
+    }
+    const context = this.socketContext;
+    if (!context || !context.attempt.temporary || context.generation !== this.generation || this.status !== "PAIRING" || !this.qrDataUrl ||
+        !context.socket.requestPairingCode || context.socket.ws?.isClosed || context.socket.ws?.isClosing ||
+        hasSignedPairingIdentity(context.creds) || registeredPhone(context.creds)) {
+      throw pairingError("PAIRING_NOT_READY", "O WhatsApp ainda não está pronto para gerar o código.");
+    }
+    if (context.pairingCodePending) {
+      throw pairingError("PAIRING_IN_PROGRESS", "Já existe uma solicitação de código de pareamento.");
+    }
+
+    const { creds, attempt, socket, generation } = context;
+    const previous = { me: creds.me, pairingCode: creds.pairingCode, registered: creds.registered };
+    const previousPhone = attempt.requestedPhone;
+    attempt.requestedPhone = phoneNumber;
+    context.pairingCodePending = true;
+    try {
+      const code = await socket.requestPairingCode(phoneNumber);
+      if (generation !== this.generation || !code) {
+        throw pairingError("PAIRING_NOT_READY", "A tentativa de pareamento precisa de um novo código.");
+      }
+      return code;
+    } catch (error) {
+      if (generation === this.generation && !hasSignedPairingIdentity(creds)) {
+        if (isCodePlaceholder(creds)) Object.assign(creds, previous);
+        attempt.requestedPhone = previousPhone;
+      }
+      throw error;
+    } finally {
+      context.pairingCodePending = false;
+    }
+  }
+
+  async confirmConnection(context) {
+    const { socket, creds, generation, attempt } = context;
+    const placeholder = isCodePlaceholder(creds) && socket.user?.id === creds.me?.id;
+    const socketPhone = placeholder ? null : verifiedPhone(socket.user?.id);
+    const credentialPhone = registeredPhone(creds);
+    const phone = socketPhone ?? credentialPhone;
+    const expected = this.pairingPhone || attempt.requestedPhone || attempt.registeredPhone;
+
+    if ((socketPhone && credentialPhone && socketPhone !== credentialPhone) || (expected && phone && expected !== phone)) {
+      await this.failAttempt(attempt, generation, "WHATSAPP_ACCOUNT_MISMATCH");
+      return;
+    }
+    if (!phone) {
+      await this.failAttempt(attempt, generation, "WHATSAPP_ACCOUNT_UNVERIFIED");
+      return;
+    }
+
+    this.clearQr();
+    this.clearPairingTimer();
+    await this.setStatus("CONNECTING");
+    if (generation !== this.generation) return;
+    if (socketPhone && !credentialPhone && socket.user?.id) creds.me = socket.user;
+    creds.registered = true;
+    await this.queueCredentialSave(context);
+    if (generation !== this.generation) return;
+    if (context.persistError) {
+      await this.failAttempt(attempt, generation, "WHATSAPP_SESSION_PERSIST_FAILED");
+      return;
+    }
+
+    try {
+      await this.onSessionConfirmed?.(phone);
+    } catch (error) {
+      console.error("[WHATSAPP][SESSION_CONFIRMATION]", error.code || error.name);
+      const codes = {
+        NUMBER_MISMATCH: "WHATSAPP_ACCOUNT_MISMATCH",
+        NUMBER_IN_USE: "WHATSAPP_ACCOUNT_NUMBER_IN_USE",
+      };
+      const reason = codes[error.code] || "WHATSAPP_SESSION_PERSIST_FAILED";
+      context.confirmationError = { reason, cleanup: Boolean(codes[error.code]) };
+      await this.failAttempt(attempt, generation, reason, context.confirmationError);
+      return;
+    }
+
+    if (attempt === this.attempt) this.pendingPairing = false;
+    attempt.temporary = false;
+    attempt.deadline = null;
+    attempt.retries = 0;
+    attempt.registeredPhone = phone;
+    attempt.requestedPhone = null;
+    if (generation !== this.generation) return;
+    const now = new Date();
+    const displayName = socket.user?.name || creds.me?.name || null;
+    await this.setStatus("CONNECTED", { phone, displayName, lastConnectedAt: now, lastDisconnectReason: null });
+    if (generation !== this.generation) return;
+    diag("CONNECTION_OPEN", { socketUserId: maskJid(socket.user?.id), socketUserLid: maskJid(socket.user?.lid) });
+    console.log("[WHATSAPP] Conectado.");
+  }
+
+  async handleConnectionClose(context, lastDisconnect) {
+    const { attempt, generation } = context;
+    if (generation !== this.generation) return;
+    const closedGeneration = ++this.generation;
+    const statusCode = extractStatusCode(lastDisconnect?.error);
+    const restartRequired = statusCode === DisconnectReason.restartRequired;
+    const loggedOut = statusCode === DisconnectReason.loggedOut;
+    const reason = statusCode ? `DISCONNECT_${statusCode}` : "CONNECTION_CLOSED";
+    this.socket = null;
+    this.socketContext = null;
+    this.clearQr();
+    this.clearPairingTimer();
+    await this.setStatus("RECONNECTING", { lastDisconnectReason: reason });
+    await this.waitForAuthWrites();
+    await this.openConfirmation;
+    if (closedGeneration !== this.generation) return;
+    diag("CONNECTION_CLOSE", { statusCode, loggedOut, error: lastDisconnect?.error?.message || null });
+
+    if (loggedOut) {
+      await this.failAttempt(attempt, closedGeneration, "LOGGED_OUT", { status: attempt.temporary ? "PAIRING_FAILED" : "LOGGED_OUT" });
+      return;
+    }
+    if (context.confirmationError) {
+      await this.failAttempt(attempt, closedGeneration, context.confirmationError.reason, context.confirmationError);
+      return;
+    }
+    if (statusCode === DisconnectReason.connectionReplaced) {
+      await this.failAttempt(attempt, closedGeneration, "WHATSAPP_CONNECTION_REPLACED");
+      return;
+    }
+    if (restartRequired && context.persistError) {
+      await this.failAttempt(attempt, closedGeneration, "WHATSAPP_SESSION_PERSIST_FAILED");
+      return;
+    }
+    const candidate = restartRequired ? registeredPhone(context.creds) : null;
+    const expected = this.pairingPhone || attempt.requestedPhone || attempt.registeredPhone;
+    if (candidate && expected && candidate !== expected) {
+      await this.failAttempt(attempt, closedGeneration, "WHATSAPP_ACCOUNT_MISMATCH");
+      return;
+    }
+    await this.scheduleReconnect(attempt, closedGeneration, restartRequired);
+  }
+
+  async failAttempt(attempt, generation, reason, { status = "PAIRING_FAILED", cleanup = true } = {}) {
+    if (generation !== this.generation || attempt !== this.attempt) return;
+    const failedGeneration = ++this.generation;
+    const socket = this.socket;
+    this.socket = null;
+    this.socketContext = null;
+    this.attempt = null;
+    this.clearQr();
+    this.clearPairingTimer();
+    this.clearReconnectTimer();
+    try { Promise.resolve(socket?.end?.(new Error(reason))).catch(() => {}); }
+    catch { try { socket?.ws?.close?.(); } catch {} }
+    await this.waitForAuthWrites();
+    await this.statusWrites;
+    if (failedGeneration !== this.generation) return;
+    if (cleanup && (attempt.temporary || reason === "LOGGED_OUT")) {
+      try { await this.authStore.clear(); }
+      catch (error) { console.error("[WHATSAPP][CLEAR_PENDING]", error.code || error.name); }
+    }
+    if (failedGeneration !== this.generation) return;
+    await this.setStatus(status, { phone: null, displayName: null, lastConnectedAt: null, lastDisconnectReason: reason });
   }
 
   async sendText({ remoteJid, text, messageId }) {
@@ -657,12 +935,15 @@ export class WhatsAppManager {
 
   async clearSession() {
     this.clearReconnectTimer();
+    this.clearPairingTimer();
     this.clearQr();
     ++this.generation;
     const sock = this.socket;
     this.socket = null;
+    this.socketContext = null;
+    this.attempt = null;
     this.status = "DISCONNECTING";
-    await this.connectionAttempt?.catch(() => {});
+    await this.waitForConnectionTasks();
     this.outboundMessageCache.clear();
     msgRetryCounterCache.flushAll();
 

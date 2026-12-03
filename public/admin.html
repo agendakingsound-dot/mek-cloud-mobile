@@ -72,11 +72,13 @@
         </div>
         <dl class="admin-session-details admin-account-data" id="accountDetails" hidden>
           <div><dt>Número associado</dt><dd id="accountPhone">—</dd></div>
+          <div id="accountPendingPhoneRow" hidden><dt>Número em pareamento</dt><dd id="accountPendingPhone"></dd></div>
           <div><dt>Conexão</dt><dd id="accountConnection">—</dd></div>
           <div><dt>Conversas</dt><dd id="accountChats">—</dd></div>
           <div><dt>Clientes</dt><dd id="accountCustomers">—</dd></div>
           <div><dt>Etiquetas</dt><dd id="accountLabels">—</dd></div>
         </dl>
+        <p class="form-help" id="accountReplacementHint" hidden>Para retomar o número associado e cancelar a troca em andamento, use Reconectar.</p>
         <p class="admin-notice" id="accountNotice" role="status" hidden></p>
       </div>
     </section>
@@ -115,7 +117,7 @@
           </dl>
 
           <section class="admin-pairing" id="pairingControls" aria-labelledby="pairingHeading" hidden>
-            <h3 id="pairingHeading">Parear dispositivo</h3>
+            <h3 id="pairingHeading" tabindex="-1">Parear dispositivo</h3>
             <form id="pairingForm">
               <div class="field">
                 <label for="phoneNumber">Número do WhatsApp</label>
@@ -144,7 +146,8 @@
           </section>
 
           <div class="admin-session-footer" id="sessionActions" hidden>
-            <button class="button button-danger" type="button" id="logoutButton" disabled>Desconectar WhatsApp</button>
+            <button class="button button-secondary" type="button" id="reconnectButton" disabled>Reconectar</button>
+            <button class="button button-danger" type="button" id="logoutButton" disabled>Limpar sessão</button>
           </div>
           <p class="admin-notice" id="message" role="status" hidden></p>
         </div>
@@ -187,7 +190,7 @@
       <p class="admin-notice" id="accountFormNotice" role="status" hidden></p>
       <div class="admin-actions">
         <button type="button" class="button button-secondary" id="accountCancel">Cancelar</button>
-        <button type="submit" class="button button-primary" id="accountSave">Salvar conta</button>
+        <button type="submit" class="button button-primary" id="accountSave">Vincular</button>
       </div>
     </form>
   </dialog>
@@ -214,11 +217,11 @@
 
   <dialog class="admin-dialog" id="logoutDialog" aria-labelledby="logoutHeading" aria-describedby="logoutDescription">
     <form method="dialog">
-      <h2 id="logoutHeading">Desconectar WhatsApp?</h2>
-      <p id="logoutDescription">A sessão do WhatsApp será apagada. Será preciso parear o aparelho novamente.</p>
+      <h2 id="logoutHeading">Limpar sessão do WhatsApp?</h2>
+      <p id="logoutDescription">As credenciais salvas serão removidas. Para retomar a conexão, faça um novo pareamento.</p>
       <div class="admin-actions">
         <button class="button button-secondary" type="submit" value="cancel" autofocus>Cancelar</button>
-        <button class="button button-danger" type="submit" value="disconnect">Desconectar WhatsApp</button>
+        <button class="button button-danger" type="submit" value="disconnect">Limpar sessão</button>
       </div>
     </form>
   </dialog>

@@ -334,6 +334,8 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       const [created, { account }] = await call("/accounts", "POST", { name: "MEK Operacional", phone: "+12025550111" });
       assert.equal(created, 201);
       assert.equal(account.status, "DRY_RUN");
+      assert.equal(account.phone, null);
+      assert.equal(account.pendingPhone, "12025550111");
       const selection = account.id;
       const [listed, { accounts }] = await call("/accounts");
       assert.equal(listed, 200);
@@ -365,8 +367,12 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       const [changed, replacement] = await call(`/accounts/${selection}/replace-number`, "POST", { phone: "+12025550114" });
       assert.equal(changed, 200);
       assert.equal(replacement.account.id, selection);
-      assert.equal(replacement.account.phone, "12025550114");
-      const [{session_id: newSession}] = (await pool.query("SELECT session_id FROM mek_accounts WHERE id=$1", [selection])).rows;
+      assert.equal(replacement.account.phone, null);
+      assert.equal(replacement.account.pendingPhone, "12025550114");
+      const [{session_id: storedSession, pending_session_id: newSession}] = (await pool.query(
+        "SELECT session_id,pending_session_id FROM mek_accounts WHERE id=$1", [selection],
+      )).rows;
+      assert.equal(storedSession, initialSession);
       assert.notEqual(newSession, initialSession);
       assert.equal((await pool.query("SELECT 1 FROM mek_whatsapp_auth_creds WHERE session_id=$1", [initialSession])).rowCount, 1);
       const [, retained] = await call(`/accounts/${selection}/settings`);

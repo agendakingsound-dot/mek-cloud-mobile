@@ -24,6 +24,7 @@ let refreshTask = null;
 
 const dateTime = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" });
 const numberFormat = new Intl.NumberFormat("pt-BR");
+const pairingMismatch = "O número do WhatsApp diverge do esperado. Pareie com o número indicado ou escolha Substituir número.";
 const whatsappStatuses = {
   INITIALIZING: ["Iniciando", "warn", "O serviço está inicializando."],
   CONNECTING: ["Conectando", "warn", "Conectando ao WhatsApp."],
@@ -32,15 +33,18 @@ const whatsappStatuses = {
   DISCONNECTING: ["Desconectando", "warn", "Aguarde o encerramento da sessão."],
   RECONNECTING: ["Reconectando", "warn", "O serviço está tentando reconectar ao WhatsApp."],
   QR: ["Pareamento pendente", "warn", "Aguardando confirmação no celular."],
+  PAIRING: ["Pareamento pendente", "warn", "Aguardando confirmação no celular."],
+  PAIRING_FAILED: ["Pareamento interrompido", "error", "Gere outro código ou use o QR Code para tentar novamente."],
   WAITING_LOCK: ["Aguardando sessão", "warn", "Aguarde a outra instância liberar a sessão."],
-  ACCOUNT_MISMATCH: ["Número divergente", "error", "Confira a conta cadastrada ou limpe a sessão para iniciar um novo pareamento."],
+  ACCOUNT_MISMATCH: ["Número divergente", "error", pairingMismatch],
   LOGGED_OUT: ["Sessão encerrada", "neutral", "Faça um novo pareamento para retomar a conexão."],
   DRY_RUN: ["Modo de teste", "warn", "Desative o modo de teste no servidor para usar o WhatsApp."],
   ERROR: ["Falha de conexão", "error", "Confira a sessão do WhatsApp e tente novamente."],
 };
 const revokedPairingStatuses = new Set([
-  "CONNECTED", "DISCONNECTED", "DISCONNECTING", "LOGGED_OUT", "WAITING_LOCK", "ACCOUNT_MISMATCH", "DRY_RUN", "ERROR",
+  "CONNECTED", "DISCONNECTED", "DISCONNECTING", "LOGGED_OUT", "WAITING_LOCK", "DRY_RUN", "ERROR",
 ]);
+const retryablePairingStatuses = new Set(["PAIRING_FAILED", "ACCOUNT_MISMATCH", "RECONNECTING"]);
 
 function readToken() {
   try { return sessionStorage.getItem(tokenKey) || ""; }
@@ -121,7 +125,10 @@ function actionError(error) {
     WHATSAPP_NOT_READY: "O WhatsApp está inicializando. Aguarde e atualize o painel.",
     WHATSAPP_CONNECT_FAILED: "Não foi possível abrir a conexão para parear. Atualize o painel e tente novamente.",
     WHATSAPP_LOGOUT_FAILED: "Não foi possível limpar a sessão. Atualize o painel e tente novamente.",
-    PAIRING_CODE_FAILED: "Não foi possível gerar o código. Aguarde alguns instantes e tente novamente.",
+    PAIRING_CODE_FAILED: "Falha ao gerar o código. Tente novamente ou use o QR Code.",
+    PAIRING_NOT_READY: "O pareamento está inicializando. Tente gerar outro código ou use o QR Code.",
+    PAIRING_PHONE_MISMATCH: pairingMismatch,
+    WHATSAPP_ACCOUNT_MISMATCH: pairingMismatch,
     UNAUTHORIZED: "Entre novamente com o token administrativo.",
   };
   return messages[error.code] || error.message;
@@ -181,36 +188,43 @@ function renderPublic() {
 }
 
 function sessionBlocked() {
-  return !state.authorized || !state.session || state.action ||
+  return !state.authorized || !state.session || state.action || state.accountAction ||
     state.session.dryRun || ["DRY_RUN", "WAITING_LOCK", "DISCONNECTING"].includes(state.session.status);
 }
 
 function canPair() {
-  return !sessionBlocked() && !state.session.connected && state.session.status !== "ACCOUNT_MISMATCH";
+  return !sessionBlocked() && !state.session.connected;
+}
+
+function canReconnect() {
+  const account = activeAccount();
+  return !sessionBlocked() && Boolean(account?.phone) && (!state.session.connected || Boolean(account.pendingPhone));
 }
 
 function renderSession() {
   const session = state.session;
   if (!state.authorized) return;
+  const account = activeAccount();
   const available = Boolean(session);
   const connected = Boolean(session?.connected);
   renderPublic();
   renderAccountDetails();
   const pairingVisible = available && !connected && !session.dryRun && ![
-    "DRY_RUN", "ACCOUNT_MISMATCH", "WAITING_LOCK", "DISCONNECTING",
+    "DRY_RUN", "WAITING_LOCK", "DISCONNECTING",
   ].includes(session.status);
 
   get("pairingControls").hidden = !pairingVisible;
   get("pairingButton").disabled = !canPair();
   get("connectButton").disabled = !canPair();
+  get("reconnectButton").disabled = !canReconnect();
   get("logoutButton").disabled = Boolean(sessionBlocked());
   get("sessionActions").hidden = !available || session.dryRun || session.status === "DRY_RUN";
-  write(get("logoutButton"), connected ? "Desconectar WhatsApp" : "Limpar sessão do WhatsApp");
 
   const field = get("phoneNumber");
   if (available) {
-    field.readOnly = Boolean(session.pairingPhone);
-    if (session.pairingPhone) field.value = "+" + session.pairingPhone;
+    const pairingPhone = session.pairingPhone || account?.pendingPhone || account?.phone;
+    field.readOnly = Boolean(pairingPhone);
+    if (pairingPhone) field.value = "+" + pairingPhone;
   }
 
   get("sessionDetails").hidden = !connected;
@@ -221,15 +235,18 @@ function renderSession() {
   get("lastConnectedRow").hidden = !lastConnected;
   write(get("lastConnected"), lastConnected);
 
-  const status = whatsappStatuses[session?.status];
-  const [, tone, detail] = status || [];
-  notice("sessionNotice", state.sessionError || (!connected ? detail : "") || "", state.sessionError ? "error" : tone);
+  const [, tone, detail] = whatsappStatuses[session?.status] || [];
+  const mismatched = session?.status === "ACCOUNT_MISMATCH" ||
+    (session?.status === "PAIRING_FAILED" && /MISMATCH/.test(session.lastDisconnectReason || ""));
+  const pairingNotice = mismatched ? pairingMismatch : detail;
+  notice("sessionNotice", state.sessionError || (!connected ? pairingNotice : "") || "",
+    state.sessionError || mismatched ? "error" : tone);
 
   if (connected && state.pairMode) notice("message", "");
   if (!available || revokedPairingStatuses.has(session.status)) {
     resetPairing();
-  } else if (session.status === "RECONNECTING") {
-    resetPairing({ keepQrMode: true });
+  } else if (retryablePairingStatuses.has(session.status) && state.pairMode === "code") {
+    resetPairing();
   }
 }
 
@@ -246,6 +263,8 @@ function endAccess(message, tone = "neutral") {
   }
   get("accountSelect").replaceChildren();
   get("accountDetails").hidden = true;
+  get("accountReplacementHint").hidden = true;
+  write(get("accountPendingPhone"), "");
   storeToken("");
   resetPairing();
   get("adminToken").value = "";
@@ -305,19 +324,30 @@ async function refreshSession() {
   const sequence = ++sessionRequest;
   const token = state.token;
   const current = () => revision === accessRevision && sequence === sessionRequest;
+  let sessionLoaded = false;
   try {
     const session = await request("/api/whatsapp/admin-status", { token });
     if (!current()) return;
+    sessionLoaded = true;
     state.session = session;
     state.sessionError = "";
     renderSession();
-    if (state.pairMode !== "qr" || !session.qrAvailable || session.connected) {
+    const pendingPhone = activeAccount()?.pendingPhone;
+    if (session.connected && pendingPhone && session.phone === pendingPhone) {
+      await refreshAccounts();
+      if (!current()) return;
+      if (activeAccount()?.phone === pendingPhone && !activeAccount()?.pendingPhone) {
+        notice("accountNotice", "Número vinculado ao WhatsApp.");
+      }
+      renderSession();
+    }
+    if (state.pairMode !== "qr" || session.connected) {
       state.qr = null;
       get("qrPanel").hidden = true;
       get("qrImage").removeAttribute("src");
       return;
     }
-    if (state.qr?.generatedAt && state.qr.generatedAt === session.qrGeneratedAt) return;
+    if (session.qrAvailable && state.qr?.generatedAt && state.qr.generatedAt === session.qrGeneratedAt) return;
     const result = await request("/api/whatsapp/qr", { token });
     if (!current() || state.pairMode !== "qr") return;
     if (result.available && /^data:image\/png;base64,/.test(result.dataUrl || "")) {
@@ -325,6 +355,10 @@ async function refreshSession() {
       get("qrImage").src = result.dataUrl;
       get("qrPanel").hidden = false;
       if (!state.action) notice("message", "");
+    } else {
+      state.qr = null;
+      get("qrPanel").hidden = true;
+      get("qrImage").removeAttribute("src");
     }
   } catch (error) {
     if (!current()) return;
@@ -332,9 +366,14 @@ async function refreshSession() {
       endAccess("O acesso expirou. Entre novamente para gerenciar o WhatsApp.", "error");
       return;
     }
-    state.session = null;
-    state.sessionError = actionError(error);
-    resetPairing();
+    if (sessionLoaded) {
+      state.sessionError = "Falha ao consultar o QR Code. Tente novamente.";
+      resetPairing({ keepQrMode: true });
+    } else {
+      state.session = null;
+      state.sessionError = actionError(error);
+      resetPairing();
+    }
     renderSession();
   }
 }
@@ -362,9 +401,12 @@ function renderAccountDetails() {
   get("accountReplace").disabled = updating || !account;
   get("accountAi").disabled = updating || !account;
   get("accountDetails").hidden = !account;
+  get("accountReplacementHint").hidden = !account?.pendingPhone || !account.phone;
   if (!account) return;
   const sessionStatus = state.session?.status || account.status;
-  write(get("accountPhone"), formattedPhone(account.phone || state.session?.phone || state.session?.pairingPhone));
+  write(get("accountPhone"), account.phone ? formattedPhone(account.phone) : "Aguardando vínculo");
+  get("accountPendingPhoneRow").hidden = !account.pendingPhone;
+  write(get("accountPendingPhone"), account.pendingPhone ? formattedPhone(account.pendingPhone) : "");
   write(get("accountConnection"), whatsappStatuses[sessionStatus]?.[0] ||
     (account.connected ? "Conectado" : "Desconectado"));
   for (const [id, key] of [["accountChats", "conversations"], ["accountCustomers", "customers"], ["accountLabels", "labels"]]) {
@@ -410,9 +452,9 @@ function openAccountDialog(kind) {
   get("accountNameField").hidden = replacing;
   get("accountNameInput").required = !replacing;
   write(get("accountDialogTitle"), replacing ? "Substituir número" : "Nova conta");
-  write(get("accountSave"), replacing ? "Substituir número" : "Salvar conta");
+  write(get("accountSave"), replacing ? "Vincular novo número" : "Vincular");
   write(get("accountDialogHint"), replacing
-    ? "Será necessário parear o novo número. Os dados do CRM continuam na conta " + activeAccount().name + "."
+    ? "Confirme o pareamento no celular para concluir a troca de número da conta " + activeAccount().name + "."
     : "");
   get("accountDialogHint").hidden = !replacing;
   notice("accountFormNotice", "");
@@ -461,6 +503,7 @@ async function perform(action, task) {
       endAccess("O acesso expirou. Entre novamente para continuar.", "error");
     } else if (revision === accessRevision) {
       notice("message", actionError(error), "error");
+      if (action === "code" || action === "qr") await refreshSession();
     }
   } finally {
     state.action = null;
@@ -487,11 +530,15 @@ get("refreshButton").addEventListener("click", () => {
 get("accountSelect").addEventListener("change", () => {
   selectAccount(get("accountSelect").value);
   resetAccountSession();
+  notice("accountNotice", "");
   void refreshSession();
 });
 get("accountNew").addEventListener("click", () => openAccountDialog("create"));
 get("accountReplace").addEventListener("click", () => openAccountDialog("replace"));
 get("accountCancel").addEventListener("click", () => get("accountDialog").close());
+get("accountDialog").addEventListener("cancel", (event) => {
+  if (state.accountAction) event.preventDefault();
+});
 get("accountForm").addEventListener("submit", async event => {
   event.preventDefault();
   if (state.accountAction || !state.authorized) return;
@@ -504,6 +551,7 @@ get("accountForm").addEventListener("submit", async event => {
   get("accountSave").disabled = true;
   get("accountCancel").disabled = true;
   renderAccountDetails();
+  let pairingAccountId;
   try {
     const { account } = await request(path, { token: state.token, method: "POST", body });
     if (revision !== accessRevision) return;
@@ -513,7 +561,10 @@ get("accountForm").addEventListener("submit", async event => {
     renderAccountSelect(get("accountSelect"), state.accounts);
     get("accountDialog").close();
     resetAccountSession();
-    notice("accountNotice", replacing ? "Número substituído. Pareie o novo aparelho para conectar." : "Conta criada. Pareie o aparelho para conectar.");
+    pairingAccountId = account.id;
+    notice("accountNotice", replacing
+      ? "Troca iniciada. Gere um código ou use o QR Code para vincular o novo número."
+      : "Conta criada. Gere um código ou use o QR Code para vincular o aparelho.");
     await Promise.all([refreshAccounts(), refreshSession()]);
   } catch (error) {
     if (revision === accessRevision) notice("accountFormNotice", actionError(error), "error");
@@ -522,6 +573,10 @@ get("accountForm").addEventListener("submit", async event => {
     get("accountSave").disabled = false;
     get("accountCancel").disabled = false;
     renderAccountDetails();
+    renderSession();
+    if (state.authorized && selectedAccountId() === pairingAccountId && !get("pairingControls").hidden) {
+      get("pairingHeading").focus();
+    }
   }
 });
 
@@ -571,7 +626,7 @@ get("pairingForm").addEventListener("submit", (event) => {
     if (!current()) return;
     const code = String(result.code || "").replace(/-/g, "").toUpperCase();
     if (!/^[A-Z0-9]{8}$/.test(code)) throw new Error("O serviço não retornou um código válido. Tente novamente.");
-    state.session = { ...state.session, status: "QR" };
+    state.session = { ...state.session, status: "PAIRING" };
     state.pairMode = "code";
     state.code = code;
     write(get("pairingCode"), code.slice(0, 4) + "-" + code.slice(4));
@@ -609,6 +664,33 @@ get("connectButton").addEventListener("click", () => {
       notice("message", "O QR Code aparecerá quando estiver disponível.");
     } else if (state.qr) {
       notice("message", "");
+    }
+  });
+});
+
+get("reconnectButton").addEventListener("click", () => {
+  if (!canReconnect()) return;
+  const account = activeAccount();
+  void perform("reconnect", async (current) => {
+    resetPairing();
+    notice("message", "Solicitando reconexão…");
+    const session = await request("/api/whatsapp/connect", {
+      token: state.token,
+      method: "POST",
+      body: { reconnect: true },
+    });
+    if (!current()) return;
+    state.session = session;
+    await refreshAccounts();
+    if (!current()) return;
+    await refreshSession();
+    if (!current()) return;
+    const message = state.session?.connected
+      ? "WhatsApp conectado."
+      : "Reconexão solicitada. Acompanhe o status da sessão.";
+    notice("message", message);
+    if (account.pendingPhone && !activeAccount()?.pendingPhone) {
+      notice("accountNotice", "Troca de número cancelada.");
     }
   });
 });
