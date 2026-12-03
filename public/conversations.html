@@ -94,6 +94,10 @@
             <ol id="conversation-messages" class="conversation-messages" aria-label="Mensagens"></ol>
           </div>
           <form id="conversation-composer" class="conversation-composer">
+            <label class="field conversation-reply-account">
+              <span>Responder por</span>
+              <select id="conversation-reply-account"></select>
+            </label>
             <label class="field">
               <span class="conversation-visually-hidden">Mensagem</span>
               <textarea id="conversation-draft" rows="2" maxlength="4000" placeholder="Escreva sua mensagem" required></textarea>
@@ -131,6 +135,10 @@
   <dialog id="conversation-new-dialog" class="conversation-dialog" aria-labelledby="conversation-new-title">
     <form id="conversation-new-form">
       <h2 id="conversation-new-title">Nova conversa</h2>
+      <label class="field">
+        <span>Conta de envio</span>
+        <select id="conversation-new-account" required></select>
+      </label>
       <label class="field">
         <span>Número do WhatsApp</span>
         <input id="conversation-new-phone" type="tel" inputmode="tel" autocomplete="off" placeholder="(21) 99999-9999" maxlength="30" required>

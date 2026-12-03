@@ -21,6 +21,11 @@ export function resolveSelectedAccount(accounts) {
   return selected;
 }
 
+export function accountCaption(account) {
+  const { code, name } = account || {};
+  return code && code !== name ? [code, name].filter(Boolean).join(" · ") : name || "";
+}
+
 export function renderAccountSelect(select, accounts) {
   resolveSelectedAccount(accounts);
   select.replaceChildren(...accounts.map(account => {

@@ -230,7 +230,8 @@
 }
 
 .conversation-row-title,
-.conversation-row-preview {
+.conversation-row-preview,
+.conversation-row-origin {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -245,6 +246,12 @@
 .conversation-row-time {
   color: var(--conversation-muted);
   font-size: 0.73rem;
+}
+
+.conversation-row-origin {
+  color: var(--panel-brand);
+  font-size: .69rem;
+  font-weight: 650;
 }
 
 .conversation-row-time {
@@ -496,6 +503,12 @@
   color: #962f26;
 }
 
+.conversation-message-origin {
+  color: var(--panel-brand);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
 .conversation-composer {
   display: grid;
   min-width: 0;
@@ -510,6 +523,21 @@
 .conversation-composer > .field {
   margin: 0;
 }
+
+.conversation-composer > .conversation-reply-account {
+  grid-column: 1 / -1;
+  grid-template-columns: max-content minmax(0, 17rem);
+  align-items: center;
+}
+
+.conversation-reply-account select {
+  min-inline-size: 0;
+  min-block-size: 36px;
+  padding: 6px 8px;
+  font-size: .82rem;
+}
+
+#conversation-new-form > .field + .field { margin-block-start: .7rem; }
 
 .conversation-composer textarea {
   width: 100%;
@@ -607,7 +635,8 @@
   .conversation-workspace[data-view="thread"] :is(.conversation-accounts, .conversation-sidebar) {
     display: none;
   }
-  .conversation-page:has(.conversation-workspace[data-view="accounts"]) :is(#open-new-conversation, #conversation-connection) {
+  .conversation-page:has(.conversation-workspace[data-view="accounts"]) #open-new-conversation,
+  .conversation-page:has(.conversation-workspace:not([data-view="thread"])) #conversation-connection {
     display: none;
   }
   .conversation-sidebar-head .conversation-accounts-back { display: inline-flex; margin-bottom: .5rem; }

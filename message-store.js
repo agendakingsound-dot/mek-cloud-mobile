@@ -78,7 +78,8 @@ export async function ensureMessagingAccountsSchema(pool) {
         ADD COLUMN IF NOT EXISTS customer_id bigint,
         ADD COLUMN IF NOT EXISTS chat_id bigint,
         ADD COLUMN IF NOT EXISTS lid text,
-        ADD COLUMN IF NOT EXISTS message_details jsonb NOT NULL DEFAULT '{}';
+        ADD COLUMN IF NOT EXISTS message_details jsonb NOT NULL DEFAULT '{}',
+        ADD COLUMN IF NOT EXISTS session_id text;
       CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_id
         ON mek_whatsapp_messages(account_id,id);
       CREATE TABLE IF NOT EXISTS mek_message_media (
@@ -168,10 +169,24 @@ export function generateRequestId() {
   return `mek-${crypto.randomUUID()}`;
 }
 
+export function conversationMessage({ raw_payload, details, media, ...message }) {
+  const recovered = raw_payload?.message ? extractMessageContent(raw_payload) : null;
+  const visibleDetails = { ...recovered?.details, ...details };
+  const recoveredType = recovered && recovered.type !== "UNKNOWN" ? recovered.type : null;
+  return {
+    ...message,
+    content: message.content ?? recovered?.text ?? null,
+    message_type: media?.media_type ?? recoveredType ?? message.message_type,
+    ...(media ? { media } : {}),
+    ...(Object.keys(visibleDetails).length ? { details: visibleDetails } : {}),
+  };
+}
+
 export class MessageStore {
-  constructor(pool, { accountId = "primary", onInbound, mediaStorage = createMediaStorage() } = {}) {
+  constructor(pool, { accountId = "primary", sessionId = null, onInbound, mediaStorage = createMediaStorage() } = {}) {
     this.pool = pool;
     this.accountId = accountId;
+    this.sessionId = sessionId;
     this.onInbound = onInbound;
     this.mediaStorage = mediaStorage;
     this.identity = new IdentityResolver(pool, accountId);
@@ -187,11 +202,12 @@ export class MessageStore {
 
     const inserted = await client.query(
       `INSERT INTO mek_whatsapp_messages AS existing
-        (account_id,request_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status,created_at,updated_at)
-       VALUES ($6, $1, 'OUTBOUND', $2, $3, 'TEXT', $4, $5, 'PENDING', NOW(), NOW())
+        (account_id,request_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status,created_at,updated_at,session_id)
+       VALUES ($6, $1, 'OUTBOUND', $2, $3, 'TEXT', $4, $5, 'PENDING', NOW(), NOW(), $7)
        ON CONFLICT (account_id,request_id) DO UPDATE
        SET status = 'PENDING',
            whatsapp_message_id = EXCLUDED.whatsapp_message_id,
+           session_id = EXCLUDED.session_id,
            error_code = NULL,
            error_message = NULL,
            updated_at = NOW()
@@ -203,7 +219,8 @@ export class MessageStore {
          AND existing.phone IS NOT DISTINCT FROM EXCLUDED.phone
          AND existing.content = EXCLUDED.content
        RETURNING *`,
-      [id, remoteJid, phone, content, messageId, this.accountId]
+      [id, remoteJid, phone, content, messageId, this.accountId,
+        parseIdentity(remoteJid)?.kind === "MESSENGER" ? null : this.sessionId]
     );
 
     if (inserted.rows[0]) {
@@ -286,14 +303,15 @@ export class MessageStore {
       const result = await client.query(
         `INSERT INTO mek_whatsapp_messages
           (account_id,direction,remote_jid,phone,whatsapp_message_id,message_type,content,status,raw_payload,
-           received_at,sent_at,created_at,updated_at,message_details)
+           received_at,sent_at,created_at,updated_at,message_details,session_id)
          VALUES ($8,$9,$1,$2,$3,$4,$5,CASE WHEN $9='OUTBOUND' THEN 'SENT' ELSE 'RECEIVED' END,$6::jsonb,
            CASE WHEN $9='INBOUND' THEN COALESCE($7::timestamptz,NOW()) END,
-           CASE WHEN $9='OUTBOUND' THEN COALESCE($7::timestamptz,NOW()) END,NOW(),NOW(),$10::jsonb)
+           CASE WHEN $9='OUTBOUND' THEN COALESCE($7::timestamptz,NOW()) END,NOW(),NOW(),$10::jsonb,$11)
          ON CONFLICT (account_id,whatsapp_message_id) DO NOTHING RETURNING *`,
         [
           remoteJid, phone || null, whatsappMessageId || null, messageType || "UNKNOWN", content || null,
           JSON.stringify(rawPayload || {}), occurredAt || null, this.accountId, direction, storedDetails,
+          rawPayload?.channel ? null : (rawPayload?.sessionId || this.sessionId),
         ],
       );
       const row = result.rows[0];
@@ -490,18 +508,7 @@ export class MessageStore {
        LIMIT $3`,
       [key, before, limit + 1, this.accountId]
     );
-    const messages = result.rows.slice(0, limit).map(({ raw_payload, details, media, ...message }) => {
-      const recovered = raw_payload?.message ? extractMessageContent(raw_payload) : null;
-      const visibleDetails = { ...recovered?.details, ...details };
-      const recoveredType = recovered && recovered.type !== "UNKNOWN" ? recovered.type : null;
-      return {
-        ...message,
-        content: message.content ?? recovered?.text ?? null,
-        message_type: media?.media_type ?? recoveredType ?? message.message_type,
-        ...(media ? { media } : {}),
-        ...(Object.keys(visibleDetails).length ? { details: visibleDetails } : {}),
-      };
-    });
+    const messages = result.rows.slice(0, limit).map(conversationMessage);
     const nextBefore = result.rows.length > limit ? messages.at(-1).id : null;
     return { messages: messages.reverse(), nextBefore };
   }

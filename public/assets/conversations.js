@@ -1,6 +1,6 @@
 "use strict";
 
-import { accountHeaders, resolveSelectedAccount, selectAccount, selectedAccountId } from "./account-selection.js";
+import { accountCaption } from "./account-selection.js";
 
 const byId = (id) => document.getElementById(id);
 const ui = {
@@ -31,12 +31,14 @@ const ui = {
   older: byId("load-older-messages"),
   readonly: byId("conversation-readonly"),
   composer: byId("conversation-composer"),
+  replyAccount: byId("conversation-reply-account"),
   draft: byId("conversation-draft"),
   send: byId("conversation-send"),
   sendStatus: byId("conversation-send-status"),
   openNew: byId("open-new-conversation"),
   newDialog: byId("conversation-new-dialog"),
   newForm: byId("conversation-new-form"),
+  newAccount: byId("conversation-new-account"),
   newPhone: byId("conversation-new-phone"),
   newStatus: byId("conversation-new-status"),
   newCancel: byId("conversation-new-cancel"),
@@ -55,6 +57,9 @@ const ui = {
 };
 
 const sessionKey = "mekAdminToken";
+const inbox = "/api/admin/inbox/conversations";
+const inboxAccounts = "/api/admin/inbox/accounts";
+const allAccounts = "all";
 const clock = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" });
 const shortDate = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short" });
 const longDate = new Intl.DateTimeFormat("pt-BR", { dateStyle: "long" });
@@ -108,8 +113,8 @@ const sendErrors = {
 const state = {
   token: "",
   session: 0,
-  connection: null,
-  statusRequest: null,
+  accountRequest: null,
+  accountsLoadedAt: 0,
   conversations: new Map(),
   drafts: new Map(),
   search: "",
@@ -119,7 +124,7 @@ const state = {
   listRequest: null,
   active: null,
   accounts: [],
-  account: null,
+  accountFilter: allAccounts,
   labelSaving: false,
 };
 let authAttempt = 0;
@@ -151,9 +156,11 @@ function make(tag, className, text = "") {
 }
 
 async function request(path, options = {}) {
-  const { token = state.token, signal, body, method = body ? "POST" : "GET", expire = true, raw = false } = options;
+  const { token = state.token, signal, body, method = body ? "POST" : "GET", expire = true, raw = false,
+    accountId } = options;
   const session = state.session;
-  const headers = { Accept: "application/json", ...accountHeaders(path) };
+  const headers = { Accept: "application/json" };
+  if (accountId) headers["X-MEK-Account"] = accountId;
   if (token) headers.Authorization = "Bearer " + token;
   if (body) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
@@ -179,9 +186,9 @@ async function request(path, options = {}) {
 
 function clearConversationState() {
   ++state.session;
-  state.connection = null;
-  state.statusRequest?.abort();
-  state.statusRequest = null;
+  state.accountRequest?.abort();
+  state.accountRequest = null;
+  state.accountsLoadedAt = 0;
   state.listRequest?.abort();
   state.listRequest = null;
   releaseThread(state.active);
@@ -196,6 +203,9 @@ function clearConversationState() {
   ui.search.value = "";
   ui.draft.value = "";
   ui.newPhone.value = "";
+  ui.newAccount.replaceChildren();
+  ui.replyAccount.replaceChildren();
+  delete ui.replyAccount.dataset.version;
   ui.list.replaceChildren();
   ui.messages.replaceChildren();
   ui.title.textContent = "";
@@ -218,7 +228,7 @@ function lock(message = "", focus = false) {
   persistToken("");
   state.token = "";
   state.accounts = [];
-  state.account = null;
+  state.accountFilter = allAccounts;
   ui.accounts.replaceChildren();
   ui.token.value = "";
   note(ui.loginStatus, message);
@@ -238,7 +248,7 @@ async function authenticate(token, remembered = false) {
   try {
     const access = await request("/api/admin/verify", { token, expire: false });
     if (!access.ok) throw new Error("Autorização indisponível.");
-    const { accounts } = await request("/api/admin/accounts", { token, expire: false });
+    const { accounts } = await request(inboxAccounts, { token, expire: false });
     if (attempt !== authAttempt) return;
     ++state.session;
     state.token = token;
@@ -249,15 +259,9 @@ async function authenticate(token, remembered = false) {
     ui.workspace.hidden = false;
     ui.signOut.hidden = false;
     state.accounts = accounts;
-    state.account = resolveSelectedAccount(accounts);
-    renderAccounts();
-    if (state.account) {
-      activateAccount(state.account, "accounts");
-      if (!remembered) ui.accounts.querySelector('[aria-pressed="true"]')?.focus();
-    } else {
-      ui.workspace.dataset.view = "accounts";
-      note(ui.accountsStatus, "Cadastre uma conta em Administração.");
-    }
+    state.accountsLoadedAt = Date.now();
+    applyAccountFilter(allAccounts, "accounts");
+    if (!remembered) ui.accounts.querySelector('[aria-pressed="true"]')?.focus();
   } catch (error) {
     if (attempt !== authAttempt) return;
     if (error.status === 401) persistToken("");
@@ -268,37 +272,45 @@ async function authenticate(token, remembered = false) {
 }
 
 function renderAccounts() {
-  ui.accounts.replaceChildren(...state.accounts.map(account => {
+  const focused = ui.accounts.contains(document.activeElement) ? document.activeElement.dataset.account : "";
+  let nextFocus;
+  const filters = [{ id: allAccounts, name: "Todas as contas" }, ...state.accounts];
+  ui.accounts.replaceChildren(...filters.map(account => {
     const entry = make("li");
     const button = make("button", "conversation-row");
     const content = make("span", "conversation-row-content");
     const number = account.phone ? formatPhone(account.phone) : "";
     button.type = "button";
     button.dataset.account = account.id;
-    button.setAttribute("aria-pressed", String(account.id === selectedAccountId()));
+    button.setAttribute("aria-pressed", String(account.id === state.accountFilter));
     const status = account.connected ? "Conectado" : ({
       DRY_RUN: "Modo de teste", ERROR: "Erro", QR: "Pareamento pendente",
       DISCONNECTED: "Desconectado", LOGGED_OUT: "Desconectado",
     }[account.status] || "Aguardando conexão");
-    content.append(make("span", "conversation-row-title", account.name),
-      make("span", "conversation-row-preview", [number, status].filter(Boolean).join(" · ")));
+    content.append(make("span", "conversation-row-title", accountCaption(account)));
+    if (account.id !== allAccounts) {
+      content.append(make("span", "conversation-row-preview", [number, status].filter(Boolean).join(" · ")));
+    }
     button.append(content);
     entry.append(button);
+    if (account.id === focused) nextFocus = button;
     return entry;
   }));
+  nextFocus?.focus({ preventScroll: true });
 }
 
-function activateAccount(account, view = "list") {
-  clearConversationState();
-  selectAccount(account.id);
-  state.account = account;
-  ui.accountName.textContent = account.name;
+function accountFor(id) {
+  return state.accounts.find(account => account.id === id);
+}
+
+function applyAccountFilter(id, view = "list") {
+  state.accountFilter = id;
+  ui.accountName.textContent = id === allAccounts ? "Todas as contas" : accountCaption(accountFor(id));
   ui.workspace.dataset.view = view;
-  ui.openNew.hidden = false;
-  note(ui.accountsStatus);
+  ui.openNew.hidden = !state.accounts.some(account => account.provider === "BAILEYS");
+  note(ui.accountsStatus, state.accounts.length ? "" : "Cadastre uma conta em Administração.");
   renderAccounts();
   resetList();
-  void refreshConnection();
   if (view === "list") ui.search.focus({ preventScroll: true });
 }
 
@@ -319,6 +331,13 @@ function compareIds(first, second) {
   return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
 }
 
+function compareTimes(first, second) {
+  const milliseconds = (asDate(first)?.getTime() || 0) - (asDate(second)?.getTime() || 0);
+  if (milliseconds) return milliseconds;
+  const micros = value => Number(/\.\d{3}(\d{1,3})(?:Z|[+-]\d{2}:?\d{2})$/i.exec(value || "")?.[1]?.padEnd(3, "0") || 0);
+  return micros(first) - micros(second);
+}
+
 function formatPhone(phone) {
   const digits = String(phone);
   const brazilian = /^55(\d{2})(\d{4,5})(\d{4})$/.exec(digits);
@@ -335,12 +354,27 @@ function titleFor(contact) {
 }
 
 function isMessenger(contact) {
-  return /^jid:[1-9]\d{3,29}@messenger$/.test(contact?.key || "");
+  return /^(?:jid:)?[1-9]\d{3,29}@messenger$/.test(contact?.jid || contact?.key || "");
 }
 
-function replyTarget(contact) {
-  return Boolean(contact?.phone) || isMessenger(contact) ||
-    Boolean(contact?.customerId && /^jid:[^\s@]+@(?:hosted\.)?lid$/.test(contact.key));
+function replyTarget(thread) {
+  if (!thread?.replyAccountId) return null;
+  const { contact, phone, replyAccountId, ownerAccountId } = thread;
+  const key = thread.localKey || (contact.jid ? "jid:" + contact.jid : contact.key);
+  const messenger = /^jid:([1-9]\d{3,29})@messenger$/.exec(key);
+  if (messenger) {
+    return replyAccountId === ownerAccountId ? { messenger: true, recipient: messenger[1] } : null;
+  }
+  if (/^[1-9]\d{9,14}$/.test(phone || "")) return { phone: "+" + phone };
+  if (replyAccountId === ownerAccountId && contact.customerId && /^jid:[^\s@]+@(?:hosted\.)?lid$/.test(key)) {
+    return { conversationKey: key };
+  }
+  return null;
+}
+
+function canUseAlternative(thread, account) {
+  return thread.confirmedPhone && /^phone:[1-9]\d{9,14}$/.test(thread.contact.key) &&
+    /^[1-9]\d{9,14}$/.test(thread.phone || "") && account?.provider === "BAILEYS" && account.connected === true;
 }
 
 function contentFor(content, type) {
@@ -349,7 +383,8 @@ function contentFor(content, type) {
 
 function renderConversations() {
   const focusedKey = ui.list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
-  const conversations = [...state.conversations.values()].sort((a, b) => compareIds(b.lastId, a.lastId));
+  const conversations = [...state.conversations.values()].sort((a, b) =>
+    compareTimes(b.lastAt, a.lastAt) || compareIds(b.lastId, a.lastId));
   const fragment = document.createDocumentFragment();
   let nextFocus;
   for (const item of conversations) {
@@ -363,6 +398,8 @@ function renderConversations() {
       make("span", "conversation-row-title", titleFor(item)),
       make("span", "conversation-row-preview", direction + contentFor(item.lastContent, item.lastType)),
     );
+    const lastAccount = accountFor(item.lastAccountId);
+    if (lastAccount) preview.append(make("span", "conversation-row-origin", accountCaption(lastAccount)));
     const date = make("time", "conversation-row-time", conversationTime(item.lastAt));
     if (asDate(item.lastAt)) date.dateTime = item.lastAt;
     row.append(preview, date);
@@ -387,15 +424,15 @@ function resetList() {
 }
 
 async function loadConversations({ more = false, quiet = false } = {}) {
-  if (!state.token || !state.account || state.listRequest || (more && !state.listCursor)) return;
+  if (!state.token || state.listRequest || (more && !state.listCursor)) return;
   const controller = new AbortController();
   state.listRequest = controller;
-  const search = new URLSearchParams({ search: state.search, limit: "30" });
+  const search = new URLSearchParams({ account: state.accountFilter, search: state.search, limit: "30" });
   if (more) search.set("before", state.listCursor);
   if (!quiet) note(ui.listStatus, "Carregando conversas…");
   ui.moreConversations.disabled = true;
   try {
-    const result = await request("/api/admin/conversations?" + search, { signal: controller.signal });
+    const result = await request(inbox + "?" + search, { signal: controller.signal });
     if (state.listRequest !== controller) return;
     let changed = !state.listLoaded;
     if (!state.listLoaded || more) state.listCursor = result.nextBefore;
@@ -403,7 +440,8 @@ async function loadConversations({ more = false, quiet = false } = {}) {
     for (const item of result.conversations) {
       const previous = state.conversations.get(item.key);
       if (!previous || previous.lastId !== item.lastId || previous.lastContent !== item.lastContent ||
-          previous.lastAt !== item.lastAt || previous.customerName !== item.customerName) changed = true;
+          previous.lastAt !== item.lastAt || previous.customerName !== item.customerName ||
+          previous.lastAccountId !== item.lastAccountId) changed = true;
       state.conversations.set(item.key, item);
     }
     if (changed) renderConversations();
@@ -423,26 +461,71 @@ async function loadConversations({ more = false, quiet = false } = {}) {
 
 function draftFor(key) {
   if (!state.drafts.has(key)) {
-    state.drafts.set(key, { text: "", attempt: null, sending: false, notice: "", tone: "" });
+    state.drafts.set(key, { text: "", attempts: new Map(), sending: false, notice: "", tone: "" });
   }
   return state.drafts.get(key);
 }
 
 function updateComposer() {
-  const active = state.active;
-  if (!replyTarget(active?.contact)) return;
-  const messenger = isMessenger(active.contact);
-  const unavailable = messenger ? !active.messengerReplyAvailable : state.connection === false;
-  const draft = draftFor(active.contact.key);
+  const thread = state.active;
+  const target = replyTarget(thread);
+  ui.composer.hidden = !target;
+  ui.readonly.hidden = Boolean(target);
+  if (!target) return;
+  const draft = draftFor(thread.contact.key);
+  const selected = accountFor(thread.replyAccountId);
+  const unavailable = target.messenger ? !thread.messengerReplyAvailable
+    : selected?.connected !== true || (thread.replyAccountId !== thread.ownerAccountId && !canUseAlternative(thread, selected));
+  renderReplyOptions(thread, draft.sending);
   if (ui.draft.value !== draft.text) ui.draft.value = draft.text;
-  ui.draft.maxLength = messenger ? 2000 : 4000;
-  ui.draft.disabled = draft.sending || (messenger && unavailable);
+  ui.draft.maxLength = target.messenger ? 2000 : 4000;
+  ui.draft.disabled = draft.sending || (target.messenger && unavailable);
   ui.send.disabled = draft.sending || unavailable || !draft.text.trim();
   ui.send.textContent = draft.sending ? "Enviando…" : "Enviar";
-  const unavailableNote = messenger
-    ? active.loaded ? "A resposta fica disponível por 24 horas após a última mensagem, com a Página conectada." : ""
-    : "O envio volta quando o WhatsApp estiver conectado.";
+  const unavailableNote = target.messenger
+    ? thread.loaded ? "A resposta fica disponível por 24 horas após a última mensagem, com a Página conectada." : ""
+    : "O envio volta quando o WhatsApp desta conta estiver conectado.";
   note(ui.sendStatus, draft.notice || (unavailable ? unavailableNote : ""), draft.tone);
+}
+
+function renderReplyOptions(thread, sending) {
+  const owner = accountFor(thread.ownerAccountId);
+  if (!owner) {
+    ui.replyAccount.replaceChildren();
+    delete ui.replyAccount.dataset.version;
+    ui.replyAccount.disabled = true;
+    return;
+  }
+  const alternatives = state.accounts.filter(account => account.id !== owner.id &&
+    (canUseAlternative(thread, account) || account.id === thread.replyAccountId));
+  const options = [owner, ...alternatives].map(account => ({
+    id: account.id,
+    caption: accountCaption(account),
+    disabled: account.id !== owner.id && !canUseAlternative(thread, account),
+  }));
+  const version = JSON.stringify(options);
+  if (ui.replyAccount.dataset.version !== version) {
+    ui.replyAccount.replaceChildren(...options.map(account => {
+      const option = make("option", "", account.caption);
+      option.value = account.id;
+      option.disabled = account.disabled;
+      return option;
+    }));
+    ui.replyAccount.dataset.version = version;
+  }
+  ui.replyAccount.value = thread.replyAccountId;
+  ui.replyAccount.disabled = sending || options.length < 2;
+}
+
+function renderThreadHeading(thread) {
+  const { contact, ownerAccountId } = thread;
+  ui.title.textContent = titleFor(contact);
+  const target = replyTarget(thread);
+  const channel = target?.messenger ? "Messenger" : target ? "WhatsApp" : "Histórico em modo de consulta";
+  const details = [accountCaption(accountFor(ownerAccountId)), channel];
+  if (contact.customerName && thread.phone) details.push(formatPhone(thread.phone));
+  ui.detail.textContent = details.filter(Boolean).join(" · ");
+  ui.labels.hidden = !thread.loaded || !contact.customerId || !ownerAccountId;
 }
 
 function openConversation(contact, focus = "title") {
@@ -452,30 +535,25 @@ function openConversation(contact, focus = "title") {
       contact, records: new Map(), views: new Map(), attachments: new Map(), cache: new Map(),
       cacheBytes: 0, previewQueue: new Set(), previewsLoading: 0,
       cursor: null, loaded: false, request: null, labels: [], labelIds: [],
+      ownerAccountId: contact.ownerAccountId, replyAccountId: contact.ownerAccountId, phone: contact.phone,
     };
     ui.messages.replaceChildren();
     ui.log.scrollTop = 0;
     ui.older.hidden = true;
     note(ui.threadStatus);
     ui.labelList.replaceChildren();
-    if (contact.customerId) void loadCustomerLabels(state.active);
   }
+  const thread = state.active;
   ui.workspace.dataset.view = "thread";
   ui.emptyThread.hidden = true;
   ui.selected.hidden = false;
-  ui.title.textContent = titleFor(contact);
-  const channel = isMessenger(contact) ? "Messenger" : replyTarget(contact) ? "WhatsApp" : "Histórico em modo de consulta";
-  const details = [state.account?.name, channel];
-  if (contact.customerName && contact.phone) details.push(formatPhone(contact.phone));
-  ui.detail.textContent = details.filter(Boolean).join(" · ");
-  ui.labels.hidden = !contact.customerId;
-  ui.composer.hidden = !replyTarget(contact);
-  ui.readonly.hidden = replyTarget(contact);
+  renderThreadHeading(thread);
   updateComposer();
   renderConversations();
-  if (focus === "draft" && replyTarget(contact) && !ui.draft.disabled) ui.draft.focus();
+  if (focus === "draft" && replyTarget(thread) && !ui.draft.disabled) ui.draft.focus();
   else ui.title.focus({ preventScroll: true });
-  if (!state.active.loaded) void loadMessages();
+  if (!thread.loaded) void loadMessages();
+  renderConnection();
 }
 
 function releaseThread(thread) {
@@ -515,7 +593,8 @@ async function loadCustomerLabels(thread, edit = false) {
   thread.labelsRevision = revision;
   try {
     const [{ labels }, { labelIds }] = await Promise.all([
-      request("/api/admin/labels"), request(customerLabelsPath(thread)),
+      request("/api/admin/labels", { accountId: thread.ownerAccountId }),
+      request(customerLabelsPath(thread), { accountId: thread.ownerAccountId }),
     ]);
     if (state.active !== thread || thread.labelsRevision !== revision) return;
     thread.labels = labels;
@@ -659,12 +738,12 @@ async function loadAttachment(thread, attachment, automatic = false) {
   attachment.controller = controller;
   attachment.button.disabled = true;
   note(attachment.status, "Carregando…");
-  const key = encodeURIComponent(thread.contact.key);
+  const key = encodeURIComponent(attachment.conversationKey);
   const path = `/api/admin/conversations/${key}/messages/${encodeURIComponent(attachment.id)}/media`;
   const current = () => state.active === thread && attachment.controller === controller &&
     thread.attachments.get(attachment.id) === attachment;
   try {
-    const response = await request(path, { signal: controller.signal, raw: true });
+    const response = await request(path, { signal: controller.signal, raw: true, accountId: attachment.accountId });
     const mime = mimeName(response.headers.get("Content-Type"));
     const mode = attachmentMode(attachment.type, mime);
     const limit = automatic ? previewLimit : attachmentLimit;
@@ -731,7 +810,10 @@ function createAttachment(thread, message, type, caption) {
   container.append(heading);
   if (details) container.append(make("p", "conversation-media-detail", details));
   container.append(preview, button, status);
-  const attachment = { id, type, label, fileName: downloadName(info.file_name, type), caption, container, preview, button, status };
+  const attachment = {
+    id, type, label, fileName: downloadName(info.file_name, type), caption, container, preview, button, status,
+    accountId: message.account_id, conversationKey: message.conversation_key,
+  };
   thread.attachments.set(id, attachment);
   button.addEventListener("click", () => void loadAttachment(thread, attachment));
   const size = Number(info.size);
@@ -793,7 +875,7 @@ function renderMessageBody(thread, view, message) {
   const caption = [details.caption, message.media?.caption, bodyText].find(value => typeof value === "string" && value.trim());
   const isAttachment = attachmentTypes.has(attachmentType);
   view.body.replaceChildren();
-  if (isAttachment && message.media) {
+  if (isAttachment && message.media && message.account_id && message.conversation_key) {
     view.body.append(createAttachment(thread, message, attachmentType, caption));
     if (caption) view.body.append(make("p", "conversation-message-text", caption));
   } else if (messageType === "CONTACT" && (details.contact || details.contacts?.length)) {
@@ -815,20 +897,22 @@ function renderMessageBody(thread, view, message) {
 }
 
 function messageSignature(message) {
-  return JSON.stringify([message.message_type, message.content, message.details, message.media]);
+  return JSON.stringify([message.message_type, message.content, message.details, message.media,
+    message.account_id, message.conversation_key]);
 }
 
 function timestampFor(message) {
-  return message.direction === "OUTBOUND"
+  return message.timestamp || (message.direction === "OUTBOUND"
     ? message.sent_at || message.created_at
-    : message.received_at || message.created_at;
+    : message.received_at || message.created_at);
 }
 
 function renderMessages(thread, { more = false, first = false } = {}) {
   const previousHeight = ui.log.scrollHeight;
   const previousTop = ui.log.scrollTop;
   const atBottom = previousHeight - previousTop - ui.log.clientHeight < 70;
-  const messages = [...thread.records.values()].sort((a, b) => compareIds(a.id, b.id));
+  const messages = [...thread.records.values()].sort((a, b) =>
+    compareTimes(timestampFor(a), timestampFor(b)) || compareIds(a.id, b.id));
   const nodes = [];
   let lastDay;
   for (const message of messages) {
@@ -856,6 +940,8 @@ function renderMessages(thread, { more = false, first = false } = {}) {
     }
     const { meta } = view;
     meta.replaceChildren();
+    const origin = accountCaption(accountFor(message.account_id));
+    if (origin) meta.append(make("span", "conversation-message-origin", origin));
     if (date) {
       const time = make("time", "", clock.format(date));
       time.dateTime = timestamp;
@@ -891,15 +977,12 @@ async function loadMessages({ more = false, quiet = false } = {}) {
   ui.older.disabled = true;
   try {
     const id = encodeURIComponent(thread.contact.key);
-    const data = await request(`/api/admin/conversations/${id}/messages?${query}`, { signal: controller.signal });
+    const data = await request(`${inbox}/${id}/messages?${query}`, { signal: controller.signal });
     if (state.active !== thread || thread.request !== controller) return;
     const first = !thread.loaded;
     if (first || more) thread.cursor = data.nextBefore;
     thread.loaded = true;
-    if (isMessenger(thread.contact)) {
-      thread.messengerReplyAvailable = data.messengerReplyAvailable === true;
-      updateComposer();
-    }
+    updateThread(thread, data, first);
     let changed = first;
     for (const message of data.messages) {
       const id = String(message.id);
@@ -913,7 +996,12 @@ async function loadMessages({ more = false, quiet = false } = {}) {
     if (changed) renderMessages(thread, { first, more });
   } catch (error) {
     if (error.name !== "AbortError" && state.active === thread) {
-      note(ui.threadStatus, "Não foi possível carregar as mensagens. Tentando novamente.", "error");
+      if (thread.contact.isNew && error.code === "CONVERSATION_NOT_FOUND") {
+        thread.loaded = true;
+        note(ui.threadStatus, "Ainda não há mensagens nesta conversa.");
+      } else {
+        note(ui.threadStatus, "Não foi possível carregar as mensagens. Tentando novamente.", "error");
+      }
     }
   } finally {
     if (thread.request === controller) {
@@ -923,28 +1011,79 @@ async function loadMessages({ more = false, quiet = false } = {}) {
   }
 }
 
-async function refreshConnection() {
-  if (!state.token || !state.account || state.statusRequest) return;
+function updateThread(thread, data, first) {
+  const previousOwner = thread.ownerAccountId;
+  const previousCustomer = thread.contact.customerId;
+  const owner = data.ownerAccountId || previousOwner;
+  const ownerChanged = owner !== previousOwner;
+  if (!thread.replyAccountId || thread.replyAccountId === previousOwner) thread.replyAccountId = owner;
+  thread.ownerAccountId = owner;
+  thread.localKey = data.conversationKey || data.messages.find(message => message.account_id === owner)?.conversation_key || thread.localKey;
+  if (data.ownerAccountId) {
+    thread.phone = data.phone;
+    thread.confirmedPhone = /^[1-9]\d{9,14}$/.test(data.phone || "");
+  }
+  thread.messengerReplyAvailable = data.messengerReplyAvailable === true;
+  thread.contact = {
+    ...thread.contact,
+    ...(data.customerName ? { customerName: data.customerName } : {}),
+    customerId: data.customerId ?? (ownerChanged ? null : previousCustomer),
+  };
+  if (first || ownerChanged || thread.contact.customerId !== previousCustomer) {
+    if (ui.labelDialog.open) ui.labelDialog.close();
+    thread.labels = [];
+    thread.labelIds = [];
+    ui.labelList.replaceChildren();
+    if (thread.contact.customerId && owner) void loadCustomerLabels(thread);
+  }
+  renderThreadHeading(thread);
+  updateComposer();
+  renderConnection();
+}
+
+function renderConnection() {
+  const thread = state.active;
+  const account = accountFor(thread?.replyAccountId);
+  const target = replyTarget(thread);
+  if (!account || !target) {
+    ui.connection.hidden = true;
+    return;
+  }
+  const connected = target.messenger ? thread.messengerReplyAvailable : account.connected;
+  const channel = target.messenger ? "Messenger" : "WhatsApp";
+  const status = connected ? "conectado" : account.status === "DRY_RUN" ? "em modo de teste" : "indisponível";
+  ui.connection.hidden = false;
+  ui.connection.dataset.state = connected ? "connected" : "unavailable";
+  const text = accountCaption(account) + " · " + channel + " " + status;
+  if (ui.connection.textContent !== text) ui.connection.textContent = text;
+}
+
+async function refreshAccounts() {
+  if (!state.token || state.accountRequest || Date.now() - state.accountsLoadedAt < 25_000) return;
   const controller = new AbortController();
-  state.statusRequest = controller;
+  state.accountRequest = controller;
   try {
-    const data = await request("/api/whatsapp/admin-status", { signal: controller.signal });
-    if (state.statusRequest !== controller) return;
-    const connected = data.connected;
-    state.connection = typeof connected === "boolean" ? connected : null;
-    const text = connected ? "WhatsApp conectado" : data.dryRun ? "WhatsApp em modo de teste" : "WhatsApp indisponível";
-    ui.connection.hidden = state.connection === null;
-    ui.connection.dataset.state = connected ? "connected" : "unavailable";
-    if (ui.connection.textContent !== text) ui.connection.textContent = text;
+    const { accounts } = await request(inboxAccounts, { signal: controller.signal });
+    if (state.accountRequest !== controller) return;
+    state.accountsLoadedAt = Date.now();
+    const changed = JSON.stringify(accounts) !== JSON.stringify(state.accounts);
+    if (!changed) return;
+    const before = state.accounts.filter(account => account.connected).map(account => account.id).join(",");
+    const after = accounts.filter(account => account.connected).map(account => account.id).join(",");
+    state.accounts = accounts;
+    ui.openNew.hidden = !state.accounts.some(account => account.provider === "BAILEYS");
+    renderAccounts();
+    if (state.accountFilter === allAccounts && before !== after) resetList();
+    else renderConversations();
+    if (!state.active) return;
+    renderThreadHeading(state.active);
+    renderMessages(state.active);
     updateComposer();
-  } catch (error) {
-    if (error.name !== "AbortError" && state.statusRequest === controller) {
-      ui.connection.hidden = false;
-      ui.connection.dataset.state = "unavailable";
-      note(ui.connection, "Status do WhatsApp indisponível");
-    }
+    renderConnection();
+  } catch {
+    // O histórico e o rascunho continuam visíveis durante uma falha pontual.
   } finally {
-    if (state.statusRequest === controller) state.statusRequest = null;
+    if (state.accountRequest === controller) state.accountRequest = null;
   }
 }
 
@@ -955,25 +1094,28 @@ function requestId() {
 
 async function sendDraft() {
   const thread = state.active;
-  const contact = thread?.contact;
-  const messenger = isMessenger(contact);
-  if (!state.token || !replyTarget(contact) ||
-      (messenger ? !thread.messengerReplyAvailable : state.connection === false)) return;
+  const target = replyTarget(thread);
+  if (!state.token || !target) return;
+  const { messenger, ...destination } = target;
+  const accountId = thread.replyAccountId;
+  const account = accountFor(accountId);
+  if (messenger ? !thread.messengerReplyAvailable : account?.connected !== true ||
+      (accountId !== thread.ownerAccountId && !canUseAlternative(thread, account))) return;
   const originalSession = state.session;
-  const draft = draftFor(contact.key);
+  const draft = draftFor(thread.contact.key);
   const message = draft.text.trim();
   if (!message || draft.sending) return;
-  if (draft.attempt?.message !== message) draft.attempt = { message, id: requestId() };
-  const attempt = draft.attempt;
+  if (!draft.attempts.has(accountId)) draft.attempts.set(accountId, requestId());
+  const attempt = draft.attempts.get(accountId);
   draft.sending = true;
   draft.notice = "";
   draft.tone = "";
   updateComposer();
   try {
-    const target = messenger ? { recipient: contact.key.slice(4, -10) }
-      : contact.phone ? { phone: "+" + contact.phone } : { conversationKey: contact.key };
     const result = await request(messenger ? "/api/admin/messages/messenger" : "/api/admin/messages/text", {
-      body: { ...target, message, requestId: attempt.id },
+      accountId,
+      body: { ...destination, message, requestId: attempt },
+      signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(20_000) : undefined,
     });
     if (originalSession !== state.session) return;
     const status = result.status || result.message?.status;
@@ -986,7 +1128,7 @@ async function sendDraft() {
         : "Envio sem confirmação. Confira o histórico desta conversa.";
     } else {
       draft.text = "";
-      draft.attempt = null;
+      draft.attempts.clear();
       draft.notice = "Mensagem enviada.";
       draft.tone = "success";
     }
@@ -997,12 +1139,12 @@ async function sendDraft() {
   } finally {
     if (originalSession === state.session) {
       draft.sending = false;
-      if (state.active?.contact.key === contact.key) {
+      if (state.active === thread) {
         updateComposer();
         void loadMessages({ quiet: true });
       }
       void loadConversations({ quiet: true });
-      void refreshConnection();
+      void refreshAccounts();
     }
   }
 }
@@ -1019,7 +1161,7 @@ function refreshVisible() {
   if (!state.token || document.visibilityState === "hidden") return;
   if (!state.searchTimer) void loadConversations({ quiet: true });
   void loadMessages({ quiet: true });
-  void refreshConnection();
+  void refreshAccounts();
 }
 
 ui.login.addEventListener("submit", (event) => {
@@ -1030,9 +1172,8 @@ ui.login.addEventListener("submit", (event) => {
 ui.signOut.addEventListener("click", () => lock("Sessão encerrada.", true));
 ui.accounts.addEventListener("click", event => {
   const id = event.target.closest("button[data-account]")?.dataset.account;
-  const account = state.accounts.find(item => item.id === id);
-  if (!account) return;
-  if (account.id !== state.account?.id) activateAccount(account);
+  if (id !== allAccounts && !accountFor(id)) return;
+  if (id !== state.accountFilter) applyAccountFilter(id);
   else {
     ui.workspace.dataset.view = "list";
     ui.search.focus({ preventScroll: true });
@@ -1055,8 +1196,9 @@ ui.createLabel.addEventListener("submit", async event => {
   state.labelSaving = true;
   ui.createLabelSave.disabled = true;
   try {
-    const { label } = await request("/api/admin/labels", { body: { name } });
-    if (state.active !== thread || !ui.labelDialog.open) return;
+    const accountId = thread.ownerAccountId;
+    const { label } = await request("/api/admin/labels", { accountId, body: { name } });
+    if (state.active !== thread || accountId !== thread.ownerAccountId || !ui.labelDialog.open) return;
     const existing = Array.from(ui.labelOptions.querySelectorAll("input")).find(input => input.value === String(label.id));
     if (existing) existing.checked = true;
     else {
@@ -1083,8 +1225,10 @@ ui.labelForm.addEventListener("submit", async event => {
   ui.labelSave.disabled = true;
   note(ui.labelStatus);
   try {
-    const result = await request(customerLabelsPath(thread), { method: "PATCH", body: { labelIds } });
-    if (state.active !== thread) return;
+    const accountId = thread.ownerAccountId;
+    const revision = thread.labelsRevision;
+    const result = await request(customerLabelsPath(thread), { accountId, method: "PATCH", body: { labelIds } });
+    if (state.active !== thread || accountId !== thread.ownerAccountId || thread.labelsRevision !== revision) return;
     thread.labelIds = result.labelIds;
     renderCustomerLabels(thread);
     ui.labelDialog.close();
@@ -1122,13 +1266,23 @@ ui.back.addEventListener("click", () => {
   (selected || ui.search).focus({ preventScroll: true });
 });
 ui.draft.addEventListener("input", () => {
-  if (!replyTarget(state.active?.contact)) return;
+  if (!replyTarget(state.active)) return;
   const draft = draftFor(state.active.contact.key);
+  if (draft.text.trim() !== ui.draft.value.trim()) draft.attempts.clear();
   draft.text = ui.draft.value;
-  if (draft.attempt?.message !== draft.text.trim()) draft.attempt = null;
   draft.notice = "";
   draft.tone = "";
   updateComposer();
+});
+ui.replyAccount.addEventListener("change", () => {
+  const thread = state.active;
+  if (!thread || draftFor(thread.contact.key).sending) return;
+  const account = accountFor(ui.replyAccount.value);
+  if (account && (account.id === thread.ownerAccountId || canUseAlternative(thread, account))) {
+    thread.replyAccountId = account.id;
+  }
+  updateComposer();
+  renderConnection();
 });
 ui.draft.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !ui.send.disabled) {
@@ -1142,6 +1296,16 @@ ui.composer.addEventListener("submit", (event) => {
 });
 ui.openNew.addEventListener("click", () => {
   ui.newForm.reset();
+  const accounts = state.accounts.filter(account => account.provider === "BAILEYS");
+  const placeholder = make("option", "", "Selecione a conta");
+  placeholder.value = "";
+  ui.newAccount.replaceChildren(placeholder, ...accounts.map(account => {
+    const option = make("option", "", accountCaption(account));
+    option.value = account.id;
+    return option;
+  }));
+  if (accounts.length === 1) ui.newAccount.value = accounts[0].id;
+  else if (accounts.some(account => account.id === state.accountFilter)) ui.newAccount.value = state.accountFilter;
   note(ui.newStatus);
   ui.newDialog.showModal();
   ui.newPhone.focus();
@@ -1155,9 +1319,11 @@ ui.newForm.addEventListener("submit", (event) => {
     ui.newPhone.focus();
     return;
   }
+  const account = accountFor(ui.newAccount.value);
+  if (account?.provider !== "BAILEYS") return;
   const key = "phone:" + phone;
   ui.newDialog.close();
-  openConversation(state.conversations.get(key) || { key, phone }, "draft");
+  openConversation(state.conversations.get(key) || { key, phone, ownerAccountId: account.id, isNew: true }, "draft");
 });
 document.addEventListener("visibilitychange", refreshVisible);
 setInterval(refreshVisible, 6000);

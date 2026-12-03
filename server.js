@@ -10,6 +10,7 @@ import { AccountRegistry } from "./account-registry.js";
 import { accountsRouter } from "./accounts-routes.js";
 import { normalizePairingPhone } from "./whatsapp.js";
 import { generateRequestId, normalizePhone, phoneToJid } from "./message-store.js";
+import { getInboxConversation, isInboxConversationKey, isInboxCursor, listInboxConversations } from "./inbox-store.js";
 import { ensureOperationsSchema } from "./operations-store.js";
 import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
 import { operationsRouter } from "./operations-routes.js";
@@ -498,17 +499,80 @@ app.get("/api/admin/verify", requireAdmin, (_req, res) => {
   res.json({ ok: true });
 });
 
-function conversationPage(query, defaultLimit) {
+function conversationPage(query, defaultLimit, validCursor = databaseIdCursor) {
   const limit = query.limit === undefined ? defaultLimit : Number(query.limit);
   const before = query.before ?? null;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 ||
       (query.limit !== undefined && typeof query.limit !== "string") ||
-      (before !== null && (typeof before !== "string" || !/^[1-9]\d{0,18}$/.test(before) ||
-        BigInt(before) > 9223372036854775807n))) {
+      (before !== null && !validCursor(before))) {
     return null;
   }
   return { limit, before };
 }
+
+function databaseIdCursor(value) {
+  return typeof value === "string" && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
+}
+
+function inboxConnection(row) {
+  const entry = registry.entries.get(row.id);
+  return entry?.sessionId === row.sessionId ? entry.whatsappStatus() : { status: "DISCONNECTED", connected: false };
+}
+
+app.use("/api/admin/inbox", requireAdmin, (_req, res, next) => {
+  if (!schemaReady || !registry) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+  next();
+});
+
+app.get("/api/admin/inbox/accounts", async (_req, res) => {
+  const rows = await registry.store.list();
+  res.json({ accounts: rows.map(row => {
+    const { status, connected } = inboxConnection(row);
+    return { id: row.id, name: row.name, phone: row.phone, provider: row.provider, status, connected,
+      isPrimary: row.id === (registry.defaultAccountId ?? PRIMARY_ACCOUNT_ID) };
+  }) });
+});
+
+app.get("/api/admin/inbox/conversations", async (req, res) => {
+  const page = conversationPage(req.query, 40, isInboxCursor);
+  const search = req.query.search ?? "";
+  const filter = req.query.account ?? "all";
+  if (!page || typeof search !== "string" || search.length > 100 ||
+      typeof filter !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(filter)) {
+    return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
+  }
+  try {
+    const rows = await registry.store.list();
+    const visibleAccountIds = rows.map(row => row.id);
+    if (filter !== "all" && !visibleAccountIds.includes(filter)) {
+      return res.status(404).json({ error: "ACCOUNT_NOT_FOUND" });
+    }
+    const accountIds = filter === "all" ? rows.filter(row => inboxConnection(row).connected).map(row => row.id) : [filter];
+    res.json(await listInboxConversations(pool, { ...page, accountIds, visibleAccountIds, search: search.trim() }));
+  } catch (error) {
+    console.error("[INBOX][LIST]", error.code || error.name);
+    res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
+  }
+});
+
+app.get("/api/admin/inbox/conversations/:key/messages", async (req, res) => {
+  const page = conversationPage(req.query, 50, isInboxCursor);
+  const key = req.params.key;
+  if (!page || !isInboxConversationKey(key)) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
+  try {
+    const accountIds = (await registry.store.list()).map(row => row.id);
+    const result = await getInboxConversation(pool, { ...page, accountIds, key });
+    if (!result) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
+    if (/^jid:[1-9]\d{3,29}@messenger$/.test(result.conversationKey)) {
+      const owner = registry.entries.get(result.ownerAccountId);
+      result.messengerReplyAvailable = Boolean(owner && await messengerReplyAllowed(owner, result.conversationKey.slice(4)));
+    }
+    res.json(result);
+  } catch (error) {
+    console.error("[INBOX][MESSAGES]", error.code || error.name);
+    res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
+  }
+});
 
 app.get("/api/admin/conversations", requireAdmin, selectAccount, async (req, res) => {
   const { messageStore } = req.mekAccount;

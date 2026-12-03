@@ -51,7 +51,7 @@ export class AccountRegistry {
       const accountId = row.id;
       const metaEnv = accountId === PRIMARY_ACCOUNT_ID ? process.env : {};
       const messageStore = new MessageStore(this.pool, {
-        accountId, onInbound: event => this.onInbound?.(accountId, event),
+        accountId, sessionId: row.sessionId, onInbound: event => this.onInbound?.(accountId, event),
       });
       const automationStore = new AutomationStore(this.pool, accountId);
       const operationsStore = new OperationsStore(this.pool, { accountId, crm: messageStore.identity, automationStore });

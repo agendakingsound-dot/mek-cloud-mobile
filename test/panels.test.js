@@ -382,7 +382,7 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       const phone = "12025550201";
       const jid = `${phone}@s.whatsapp.net`;
       let notifications = 0;
-      const store = new MessageStore(pool, { mediaStorage: createMediaStorage({ directory: mediaDirectory }),
+      const store = new MessageStore(pool, { sessionId: "primary-fixture", mediaStorage: createMediaStorage({ directory: mediaDirectory }),
         onInbound: () => { notifications += 1; } });
       const created = await request("/api/admin/accounts", {
         method: "POST", headers: { ...adminHeaders, "Content-Type": "application/json" },
@@ -391,7 +391,7 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       assert.equal(created.status, 201);
       const { account: secondary } = await created.json();
       const otherStore = new MessageStore(pool, {
-        accountId: secondary.id, mediaStorage: createMediaStorage({ directory: mediaDirectory }),
+        accountId: secondary.id, sessionId: "secondary-fixture", mediaStorage: createMediaStorage({ directory: mediaDirectory }),
       });
       const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nBUAAAAASUVORK5CYII=", "base64");
       let downloads = 0;
@@ -461,6 +461,40 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       assert.deepEqual(Buffer.from(await file.arrayBuffer()), bytes);
       const otherHistory = await request(base, { headers: otherHeaders });
       assert.deepEqual((await otherHistory.json()).messages.map(message => message.id), [other.id]);
+
+      const accountsPath = "/api/admin/inbox/accounts";
+      const inboxPath = "/api/admin/inbox/conversations";
+      const inboxHistory = inboxPath + "/" + encodeURIComponent("phone:" + phone) + "/messages";
+      for (const route of [accountsPath, inboxPath, inboxHistory]) {
+        assert.equal((await request(route)).status, 401);
+        assert.equal((await request(route, { headers: apiHeaders })).status, 401);
+      }
+      const { accounts } = await (await request(accountsPath, { headers: adminHeaders })).json();
+      assert.ok(accounts.some(account => account.id === secondary.id && !account.connected));
+      assert.deepEqual(await (await request(inboxPath, { headers: adminHeaders })).json(),
+        { conversations: [], nextBefore: null });
+      const filteredPath = inboxPath + "?account=" + secondary.id + "&search=" + phone;
+      const { conversations } = await (await request(filteredPath, { headers: adminHeaders })).json();
+      assert.equal(conversations.length, 1);
+      assert.equal(conversations[0].lastAccountId, secondary.id);
+
+      await otherStore.reserveOutbound({
+        remoteJid: jid, phone, requestId: "inbox-reply-fixture", messageId: "outbox-provider-fixture",
+        content: "Resposta pela conta secundária",
+      });
+      const shared = await request(inboxHistory, { headers: otherHeaders });
+      assert.equal(shared.status, 200);
+      const sharedPayload = await shared.text();
+      assert.doesNotMatch(sharedPayload, /raw_payload|object_key|privateMarker/);
+      const { messages: sharedMessages } = JSON.parse(sharedPayload);
+      const imageCopies = sharedMessages.filter(message => message.message_id === input.whatsappMessageId);
+      assert.deepEqual(new Map(imageCopies.map(message => [message.account_id, message.session_id])),
+        new Map([["primary", "primary-fixture"], [secondary.id, "secondary-fixture"]]));
+      assert.equal(sharedMessages.find(message => message.id === imageId).media.size, bytes.length);
+      assert.equal(sharedMessages.find(message => message.id === old.id).content, "Texto recuperado");
+      assert.deepEqual(sharedMessages.filter(message => message.message_id === "outbox-provider-fixture")
+        .map(message => [message.account_id, message.session_id, message.direction]),
+      [[secondary.id, "secondary-fixture", "OUTBOUND"]]);
     });
   } catch (error) {
     if (childLogs) t.diagnostic(childLogs);
