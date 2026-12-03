@@ -530,6 +530,18 @@
   align-items: center;
 }
 
+.conversation-takeover {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.7rem;
+}
+
+.conversation-page:has(.conversation-workspace[data-view="thread"]) #open-new-conversation {
+  display: none;
+}
+
 .conversation-reply-account select {
   min-inline-size: 0;
   min-block-size: 36px;

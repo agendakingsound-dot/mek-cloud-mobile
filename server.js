@@ -383,7 +383,16 @@ async function sendTextMessage(req, res) {
     return res.status(400).json({ error: "INVALID_REQUEST_ID" });
   }
 
-  if (req.path.startsWith("/api/admin/") && typeof req.body?.conversationKey === "string") {
+  const sharedKey = req.body?.inboxConversationKey;
+  if (req.path.startsWith("/api/admin/") && sharedKey !== undefined) {
+    if (!isInboxConversationKey(sharedKey)) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
+    if (!whatsapp.getPublicStatus().connected) return res.status(503).json({ error: "WHATSAPP_NOT_CONNECTED" });
+    const accountIds = (await registry.store.list()).map(account => account.id);
+    const conversation = await getInboxConversation(pool, { accountIds, key: sharedKey, limit: 1 });
+    if (!conversation) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
+    if (!conversation.phone) return res.status(409).json({ error: "CONVERSATION_PHONE_UNAVAILABLE" });
+    target = { phone: conversation.phone, remoteJid: phoneToJid("+" + conversation.phone) };
+  } else if (req.path.startsWith("/api/admin/") && typeof req.body?.conversationKey === "string") {
     const key = req.body.conversationKey;
     if (key.length > 150) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
     target = await messageStore.getConversationTarget(key);

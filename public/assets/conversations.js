@@ -31,6 +31,8 @@ const ui = {
   older: byId("load-older-messages"),
   readonly: byId("conversation-readonly"),
   composer: byId("conversation-composer"),
+  takeover: byId("conversation-takeover"),
+  assume: byId("conversation-assume"),
   replyAccount: byId("conversation-reply-account"),
   draft: byId("conversation-draft"),
   send: byId("conversation-send"),
@@ -95,7 +97,8 @@ const messageStatusLabels = {
   ERROR: "Falha no envio",
 };
 const sendErrors = {
-  WHATSAPP_NOT_CONNECTED: "O WhatsApp está desconectado. Tente novamente quando voltar.",
+  WHATSAPP_NOT_CONNECTED: "A conta de envio está offline. Confira as contas disponíveis neste chat.",
+  CONVERSATION_PHONE_UNAVAILABLE: "O CRM ainda não tem um telefone confirmado para este contato.",
   MEK_DRY_RUN_BLOCKED: "O envio está indisponível enquanto o modo de teste estiver ativo.",
   REQUEST_ID_CONFLICT: "O envio anterior já está registrado. Confira o histórico da conversa.",
   INVALID_PHONE_NUMBER: "Confira o número de destino.",
@@ -365,7 +368,9 @@ function replyTarget(thread) {
   if (messenger) {
     return { messenger: true, recipient: messenger[1] };
   }
-  if (/^[1-9]\d{9,14}$/.test(phone || "")) return { phone: "+" + phone };
+  const inboxKey = thread.inboxKey || contact.key;
+  if (!contact.isNew && /^phone:[1-9]\d{9,14}$/.test(inboxKey)) return { inboxConversationKey: inboxKey };
+  if (contact.isNew && /^[1-9]\d{9,14}$/.test(phone || "")) return { phone: "+" + phone };
   if (contact.customerId && /^jid:[^\s@]+@(?:hosted\.)?lid$/.test(key)) {
     return { conversationKey: key };
   }
@@ -377,9 +382,8 @@ function eligibleReplyAccounts(thread, target = replyTarget(thread)) {
   const owner = accountFor(thread.ownerAccountId);
   if (target.messenger) return owner && thread.messengerReplyAvailable ? [owner] : [];
 
-  const canUseAnotherAccount = thread.confirmedPhone && Boolean(target.phone);
   return state.accounts.filter(account => account.provider === "BAILEYS" && account.connected === true &&
-    (account.id === owner?.id || canUseAnotherAccount));
+    (account.id === owner?.id || target.inboxConversationKey));
 }
 
 function selectReplyAccount(thread, accounts, draft) {
@@ -492,6 +496,7 @@ function updateComposer() {
   selectReplyAccount(thread, accounts, draft);
   const unavailable = !accounts.some(account => account.id === thread.replyAccountId);
   renderReplyOptions(thread, accounts, draft.sending);
+  renderTakeover(thread, target, accounts, draft.sending);
   if (ui.draft.value !== draft.text) ui.draft.value = draft.text;
   ui.draft.maxLength = target.messenger ? 2000 : 4000;
   ui.draft.disabled = draft.sending || (target.messenger && unavailable);
@@ -499,8 +504,21 @@ function updateComposer() {
   ui.send.textContent = draft.sending ? "Enviando…" : "Enviar";
   const unavailableNote = target.messenger
     ? thread.loaded ? "A resposta fica disponível por 24 horas após a última mensagem, com a Página conectada." : ""
-    : accounts.length ? "Escolha a conta para continuar o envio." : "Nenhuma conta elegível está conectada para este envio.";
+    : accounts.length ? "Escolha a conta para continuar o envio."
+      : target.conversationKey ? "Este contato depende da conta de origem até o CRM confirmar o telefone."
+        : "Nenhuma conta elegível está conectada para este envio.";
   note(ui.sendStatus, draft.notice || (unavailable ? unavailableNote : ""), draft.tone);
+}
+
+function renderTakeover(thread, target, accounts, sending) {
+  const owner = accountFor(thread.ownerAccountId);
+  const offline = owner && !owner.connected && !thread.contact.isNew && !target.messenger;
+  ui.takeover.hidden = !offline;
+  const account = offline && (accounts.find(item => item.id === thread.replyAccountId) || accounts[0]);
+  ui.assume.hidden = !account;
+  ui.assume.disabled = sending;
+  ui.assume.dataset.accountId = account?.id || "";
+  if (account) ui.assume.textContent = "Assumir com " + accountCaption(account);
 }
 
 function renderReplyOptions(thread, accounts, sending) {
@@ -1024,12 +1042,12 @@ function updateThread(thread, data, first) {
   thread.localKey = data.conversationKey || data.messages.find(message => message.account_id === owner)?.conversation_key || thread.localKey;
   if (data.ownerAccountId) {
     thread.phone = data.phone;
-    thread.confirmedPhone = /^[1-9]\d{9,14}$/.test(data.phone || "") &&
-      (data.key || thread.contact.key) === "phone:" + data.phone;
+    thread.inboxKey = data.key || thread.contact.key;
   }
   thread.messengerReplyAvailable = data.messengerReplyAvailable === true;
   thread.contact = {
     ...thread.contact,
+    ...(data.ownerAccountId ? { isNew: false } : {}),
     ...(data.customerName ? { customerName: data.customerName } : {}),
     customerId: data.customerId ?? (ownerChanged ? null : previousCustomer),
   };
@@ -1273,16 +1291,19 @@ ui.draft.addEventListener("input", () => {
   draft.tone = "";
   updateComposer();
 });
-ui.replyAccount.addEventListener("change", () => {
+function chooseReplyAccount(selected) {
   const thread = state.active;
-  if (!thread || draftFor(thread.contact.key).sending) return;
-  const selected = ui.replyAccount.value;
-  if (eligibleReplyAccounts(thread).some(account => account.id === selected)) {
-    thread.preferredReplyAccountId = selected;
-    thread.replyAccountId = selected;
-  }
+  if (!thread || draftFor(thread.contact.key).sending ||
+      !eligibleReplyAccounts(thread).some(account => account.id === selected)) return false;
+  thread.preferredReplyAccountId = selected;
+  thread.replyAccountId = selected;
   updateComposer();
   renderConnection();
+  return true;
+}
+ui.replyAccount.addEventListener("change", () => chooseReplyAccount(ui.replyAccount.value));
+ui.assume.addEventListener("click", () => {
+  if (chooseReplyAccount(ui.assume.dataset.accountId)) ui.draft.focus();
 });
 ui.draft.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !ui.send.disabled) {
@@ -1295,6 +1316,7 @@ ui.composer.addEventListener("submit", (event) => {
   void sendDraft();
 });
 ui.openNew.addEventListener("click", () => {
+  if (ui.workspace.dataset.view === "thread") return;
   ui.newForm.reset();
   const accounts = state.accounts.filter(account => account.provider === "BAILEYS");
   const placeholder = make("option", "", "Selecione a conta");

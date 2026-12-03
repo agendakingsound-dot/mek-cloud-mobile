@@ -94,6 +94,10 @@
             <ol id="conversation-messages" class="conversation-messages" aria-label="Mensagens"></ol>
           </div>
           <form id="conversation-composer" class="conversation-composer">
+            <div id="conversation-takeover" class="conversation-takeover" hidden>
+              <p class="conversation-note" role="status">Conta original offline</p>
+              <button id="conversation-assume" class="button button-secondary" type="button" hidden></button>
+            </div>
             <label class="field conversation-reply-account">
               <span>Enviar por</span>
               <select id="conversation-reply-account"></select>
@@ -105,7 +109,7 @@
             <button id="conversation-send" class="button button-primary" type="submit" disabled>Enviar</button>
             <p id="conversation-send-status" class="conversation-note" role="status"></p>
           </form>
-          <p id="conversation-readonly" class="conversation-readonly" hidden>Para responder, abra uma nova conversa com o número do contato.</p>
+          <p id="conversation-readonly" class="conversation-readonly" hidden>Destino indisponível para responder a este histórico.</p>
         </div>
       </section>
     </div>
