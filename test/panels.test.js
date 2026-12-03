@@ -470,9 +470,13 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
         assert.equal((await request(route, { headers: apiHeaders })).status, 401);
       }
       const { accounts } = await (await request(accountsPath, { headers: adminHeaders })).json();
-      assert.ok(accounts.some(account => account.id === secondary.id && !account.connected));
-      assert.deepEqual(await (await request(inboxPath, { headers: adminHeaders })).json(),
-        { conversations: [], nextBefore: null });
+      assert.ok(accounts.some(account => account.id === secondary.id));
+      assert.ok(accounts.every(account => !account.connected));
+      const all = await request(inboxPath + "?search=" + phone, { headers: otherHeaders });
+      assert.equal(all.status, 200);
+      const { conversations: allConversations } = await all.json();
+      assert.deepEqual(allConversations.map(conversation => conversation.key), ["phone:" + phone]);
+      assert.deepEqual(new Set(allConversations[0].sourceAccountIds), new Set(["primary", secondary.id]));
       const filteredPath = inboxPath + "?account=" + secondary.id + "&search=" + phone;
       const { conversations } = await (await request(filteredPath, { headers: adminHeaders })).json();
       assert.equal(conversations.length, 1);
@@ -487,6 +491,7 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       const sharedPayload = await shared.text();
       assert.doesNotMatch(sharedPayload, /raw_payload|object_key|privateMarker/);
       const { messages: sharedMessages } = JSON.parse(sharedPayload);
+      assert.ok(sharedMessages.every(message => message.conversation_id === "phone:" + phone));
       const imageCopies = sharedMessages.filter(message => message.message_id === input.whatsappMessageId);
       assert.deepEqual(new Map(imageCopies.map(message => [message.account_id, message.session_id])),
         new Map([["primary", "primary-fixture"], [secondary.id, "secondary-fixture"]]));

@@ -358,23 +358,38 @@ function isMessenger(contact) {
 }
 
 function replyTarget(thread) {
-  if (!thread?.replyAccountId) return null;
-  const { contact, phone, replyAccountId, ownerAccountId } = thread;
+  if (!thread?.ownerAccountId) return null;
+  const { contact, phone } = thread;
   const key = thread.localKey || (contact.jid ? "jid:" + contact.jid : contact.key);
   const messenger = /^jid:([1-9]\d{3,29})@messenger$/.exec(key);
   if (messenger) {
-    return replyAccountId === ownerAccountId ? { messenger: true, recipient: messenger[1] } : null;
+    return { messenger: true, recipient: messenger[1] };
   }
   if (/^[1-9]\d{9,14}$/.test(phone || "")) return { phone: "+" + phone };
-  if (replyAccountId === ownerAccountId && contact.customerId && /^jid:[^\s@]+@(?:hosted\.)?lid$/.test(key)) {
+  if (contact.customerId && /^jid:[^\s@]+@(?:hosted\.)?lid$/.test(key)) {
     return { conversationKey: key };
   }
   return null;
 }
 
-function canUseAlternative(thread, account) {
-  return thread.confirmedPhone && /^phone:[1-9]\d{9,14}$/.test(thread.contact.key) &&
-    /^[1-9]\d{9,14}$/.test(thread.phone || "") && account?.provider === "BAILEYS" && account.connected === true;
+function eligibleReplyAccounts(thread, target = replyTarget(thread)) {
+  if (!target) return [];
+  const owner = accountFor(thread.ownerAccountId);
+  if (target.messenger) return owner && thread.messengerReplyAvailable ? [owner] : [];
+
+  const canUseAnotherAccount = thread.confirmedPhone && Boolean(target.phone);
+  return state.accounts.filter(account => account.provider === "BAILEYS" && account.connected === true &&
+    (account.id === owner?.id || canUseAnotherAccount));
+}
+
+function selectReplyAccount(thread, accounts, draft) {
+  if (draft.sending) return;
+  if (draft.attempts.size) {
+    if (!accounts.some(account => account.id === thread.replyAccountId)) thread.replyAccountId = null;
+    return;
+  }
+  const candidates = [thread.preferredReplyAccountId, thread.ownerAccountId, thread.replyAccountId];
+  thread.replyAccountId = candidates.find(id => accounts.some(account => account.id === id)) || accounts[0]?.id || null;
 }
 
 function contentFor(content, type) {
@@ -473,10 +488,10 @@ function updateComposer() {
   ui.readonly.hidden = Boolean(target);
   if (!target) return;
   const draft = draftFor(thread.contact.key);
-  const selected = accountFor(thread.replyAccountId);
-  const unavailable = target.messenger ? !thread.messengerReplyAvailable
-    : selected?.connected !== true || (thread.replyAccountId !== thread.ownerAccountId && !canUseAlternative(thread, selected));
-  renderReplyOptions(thread, draft.sending);
+  const accounts = eligibleReplyAccounts(thread, target);
+  selectReplyAccount(thread, accounts, draft);
+  const unavailable = !accounts.some(account => account.id === thread.replyAccountId);
+  renderReplyOptions(thread, accounts, draft.sending);
   if (ui.draft.value !== draft.text) ui.draft.value = draft.text;
   ui.draft.maxLength = target.messenger ? 2000 : 4000;
   ui.draft.disabled = draft.sending || (target.messenger && unavailable);
@@ -484,37 +499,26 @@ function updateComposer() {
   ui.send.textContent = draft.sending ? "Enviando…" : "Enviar";
   const unavailableNote = target.messenger
     ? thread.loaded ? "A resposta fica disponível por 24 horas após a última mensagem, com a Página conectada." : ""
-    : "O envio volta quando o WhatsApp desta conta estiver conectado.";
+    : accounts.length ? "Escolha a conta para continuar o envio." : "Nenhuma conta elegível está conectada para este envio.";
   note(ui.sendStatus, draft.notice || (unavailable ? unavailableNote : ""), draft.tone);
 }
 
-function renderReplyOptions(thread, sending) {
-  const owner = accountFor(thread.ownerAccountId);
-  if (!owner) {
-    ui.replyAccount.replaceChildren();
-    delete ui.replyAccount.dataset.version;
-    ui.replyAccount.disabled = true;
-    return;
-  }
-  const alternatives = state.accounts.filter(account => account.id !== owner.id &&
-    (canUseAlternative(thread, account) || account.id === thread.replyAccountId));
-  const options = [owner, ...alternatives].map(account => ({
-    id: account.id,
-    caption: accountCaption(account),
-    disabled: account.id !== owner.id && !canUseAlternative(thread, account),
-  }));
+function renderReplyOptions(thread, accounts, sending) {
+  const selected = accounts.some(account => account.id === thread.replyAccountId) ? thread.replyAccountId : "";
+  const options = accounts.map(account => ({ id: account.id, caption: accountCaption(account) }));
+  if (!selected) options.unshift({ id: "", caption: accounts.length ? "Selecione uma conta" : "Nenhuma conta disponível" });
   const version = JSON.stringify(options);
   if (ui.replyAccount.dataset.version !== version) {
     ui.replyAccount.replaceChildren(...options.map(account => {
       const option = make("option", "", account.caption);
       option.value = account.id;
-      option.disabled = account.disabled;
+      option.disabled = !account.id;
       return option;
     }));
     ui.replyAccount.dataset.version = version;
   }
-  ui.replyAccount.value = thread.replyAccountId;
-  ui.replyAccount.disabled = sending || options.length < 2;
+  ui.replyAccount.value = selected;
+  ui.replyAccount.disabled = sending || accounts.length === 0 || (accounts.length === 1 && Boolean(selected));
 }
 
 function renderThreadHeading(thread) {
@@ -535,7 +539,7 @@ function openConversation(contact, focus = "title") {
       contact, records: new Map(), views: new Map(), attachments: new Map(), cache: new Map(),
       cacheBytes: 0, previewQueue: new Set(), previewsLoading: 0,
       cursor: null, loaded: false, request: null, labels: [], labelIds: [],
-      ownerAccountId: contact.ownerAccountId, replyAccountId: contact.ownerAccountId, phone: contact.phone,
+      ownerAccountId: contact.ownerAccountId, phone: contact.phone,
     };
     ui.messages.replaceChildren();
     ui.log.scrollTop = 0;
@@ -940,8 +944,8 @@ function renderMessages(thread, { more = false, first = false } = {}) {
     }
     const { meta } = view;
     meta.replaceChildren();
-    const origin = accountCaption(accountFor(message.account_id));
-    if (origin) meta.append(make("span", "conversation-message-origin", origin));
+    const origin = accountCaption(accountFor(message.account_id)) || "Conta não identificada";
+    meta.append(make("span", "conversation-message-origin", (outbound ? "Enviado por: " : "Recebido por: ") + origin));
     if (date) {
       const time = make("time", "", clock.format(date));
       time.dateTime = timestamp;
@@ -1016,12 +1020,12 @@ function updateThread(thread, data, first) {
   const previousCustomer = thread.contact.customerId;
   const owner = data.ownerAccountId || previousOwner;
   const ownerChanged = owner !== previousOwner;
-  if (!thread.replyAccountId || thread.replyAccountId === previousOwner) thread.replyAccountId = owner;
   thread.ownerAccountId = owner;
   thread.localKey = data.conversationKey || data.messages.find(message => message.account_id === owner)?.conversation_key || thread.localKey;
   if (data.ownerAccountId) {
     thread.phone = data.phone;
-    thread.confirmedPhone = /^[1-9]\d{9,14}$/.test(data.phone || "");
+    thread.confirmedPhone = /^[1-9]\d{9,14}$/.test(data.phone || "") &&
+      (data.key || thread.contact.key) === "phone:" + data.phone;
   }
   thread.messengerReplyAvailable = data.messengerReplyAvailable === true;
   thread.contact = {
@@ -1043,7 +1047,7 @@ function updateThread(thread, data, first) {
 
 function renderConnection() {
   const thread = state.active;
-  const account = accountFor(thread?.replyAccountId);
+  const account = accountFor(thread?.replyAccountId || thread?.ownerAccountId);
   const target = replyTarget(thread);
   if (!account || !target) {
     ui.connection.hidden = true;
@@ -1068,13 +1072,10 @@ async function refreshAccounts() {
     state.accountsLoadedAt = Date.now();
     const changed = JSON.stringify(accounts) !== JSON.stringify(state.accounts);
     if (!changed) return;
-    const before = state.accounts.filter(account => account.connected).map(account => account.id).join(",");
-    const after = accounts.filter(account => account.connected).map(account => account.id).join(",");
     state.accounts = accounts;
     ui.openNew.hidden = !state.accounts.some(account => account.provider === "BAILEYS");
     renderAccounts();
-    if (state.accountFilter === allAccounts && before !== after) resetList();
-    else renderConversations();
+    renderConversations();
     if (!state.active) return;
     renderThreadHeading(state.active);
     renderMessages(state.active);
@@ -1098,9 +1099,7 @@ async function sendDraft() {
   if (!state.token || !target) return;
   const { messenger, ...destination } = target;
   const accountId = thread.replyAccountId;
-  const account = accountFor(accountId);
-  if (messenger ? !thread.messengerReplyAvailable : account?.connected !== true ||
-      (accountId !== thread.ownerAccountId && !canUseAlternative(thread, account))) return;
+  if (!eligibleReplyAccounts(thread, target).some(account => account.id === accountId)) return;
   const originalSession = state.session;
   const draft = draftFor(thread.contact.key);
   const message = draft.text.trim();
@@ -1277,9 +1276,10 @@ ui.draft.addEventListener("input", () => {
 ui.replyAccount.addEventListener("change", () => {
   const thread = state.active;
   if (!thread || draftFor(thread.contact.key).sending) return;
-  const account = accountFor(ui.replyAccount.value);
-  if (account && (account.id === thread.ownerAccountId || canUseAlternative(thread, account))) {
-    thread.replyAccountId = account.id;
+  const selected = ui.replyAccount.value;
+  if (eligibleReplyAccounts(thread).some(account => account.id === selected)) {
+    thread.preferredReplyAccountId = selected;
+    thread.replyAccountId = selected;
   }
   updateComposer();
   renderConnection();

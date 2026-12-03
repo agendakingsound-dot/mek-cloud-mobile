@@ -136,7 +136,7 @@ export async function getInboxConversation(pool, { accountIds, key, before = nul
       s.source_account_ids[1] AS "ownerAccountId",s.source_account_ids AS "sourceAccountIds",
       owner.conversation_key AS "conversationKey",owner.customer_id AS "customerId",
       owner.customer_name AS "customerName",owner.chat_id AS "chatId",
-      p.id,p.account_id,p.remote_jid,p.customer_id,p.conversation_key,
+      p.id,p.account_id,p.remote_jid,p.customer_id,p.chat_id,p.conversation_key,
       p.direction,p.content,p.message_type,p.status,p.created_at,p.sent_at,p.received_at,
       p.message_at AS timestamp,to_char(p.message_at AT TIME ZONE 'UTC','${microsecondFormat}') AS cursor_at,
       m.whatsapp_message_id AS message_id,m.session_id,m.message_details AS details,m.raw_payload,
@@ -164,7 +164,7 @@ export async function getInboxConversation(pool, { accountIds, key, before = nul
     inbox_key: _inboxKey, phone: _phone, ownerAccountId: _owner, sourceAccountIds: _sources,
     conversationKey: _conversationKey, customerId: _customerId, customerName: _customerName, chatId: _chatId,
     cursor_at, session_id, ...row
-  }) => conversationMessage({ ...row, timestamp: cursor_at,
+  }) => conversationMessage({ ...row, conversation_id: canonicalKey, timestamp: cursor_at,
     session_id: sessionId(session_id) || sessionId(row.raw_payload?.sessionId) })).reverse();
   return { key: canonicalKey, phone, ownerAccountId, sourceAccountIds,
     conversationKey, customerId, customerName, chatId, messages, nextBefore };

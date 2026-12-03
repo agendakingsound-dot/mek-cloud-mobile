@@ -547,7 +547,7 @@ app.get("/api/admin/inbox/conversations", async (req, res) => {
     if (filter !== "all" && !visibleAccountIds.includes(filter)) {
       return res.status(404).json({ error: "ACCOUNT_NOT_FOUND" });
     }
-    const accountIds = filter === "all" ? rows.filter(row => inboxConnection(row).connected).map(row => row.id) : [filter];
+    const accountIds = filter === "all" ? visibleAccountIds : [filter];
     res.json(await listInboxConversations(pool, { ...page, accountIds, visibleAccountIds, search: search.trim() }));
   } catch (error) {
     console.error("[INBOX][LIST]", error.code || error.name);
