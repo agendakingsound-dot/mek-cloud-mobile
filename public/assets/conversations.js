@@ -62,11 +62,21 @@ const messageTypeLabels = {
   IMAGE: "Imagem",
   VIDEO: "Vídeo",
   AUDIO: "Áudio",
+  VOICE: "Mensagem de voz",
+  PTT: "Mensagem de voz",
   DOCUMENT: "Documento",
   STICKER: "Figurinha",
   CONTACT: "Contato",
   LOCATION: "Localização",
 };
+const attachmentTypes = new Set(["IMAGE", "VIDEO", "AUDIO", "VOICE", "PTT", "DOCUMENT", "STICKER"]);
+const imageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]);
+const audioTypes = new Set(["audio/ogg", "audio/opus", "audio/mpeg", "audio/mp4", "audio/aac", "audio/wav", "audio/webm", "audio/x-m4a", "audio/flac", "audio/amr"]);
+const videoTypes = new Set(["video/mp4", "video/webm", "video/ogg", "video/quicktime", "video/3gpp"]);
+const previewLimit = 4 * 1024 * 1024;
+const attachmentLimit = 25 * 1024 * 1024;
+const cacheLimit = 48 * 1024 * 1024;
+const maxCachedAttachments = 12;
 const messageStatusLabels = {
   PENDING: "Em processamento",
   UNCERTAIN: "Envio sem confirmação",
@@ -141,7 +151,7 @@ function make(tag, className, text = "") {
 }
 
 async function request(path, options = {}) {
-  const { token = state.token, signal, body, method = body ? "POST" : "GET", expire = true } = options;
+  const { token = state.token, signal, body, method = body ? "POST" : "GET", expire = true, raw = false } = options;
   const session = state.session;
   const headers = { Accept: "application/json", ...accountHeaders(path) };
   if (token) headers.Authorization = "Bearer " + token;
@@ -156,6 +166,7 @@ async function request(path, options = {}) {
   if (response.status === 401 && expire && session === state.session) {
     lock("Entre novamente para acessar as conversas.");
   }
+  if (raw && response.ok) return response;
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(data.message || "A solicitação encontrou um erro.");
@@ -173,7 +184,7 @@ function clearConversationState() {
   state.statusRequest = null;
   state.listRequest?.abort();
   state.listRequest = null;
-  state.active?.request?.abort();
+  releaseThread(state.active);
   state.active = null;
   state.listLoaded = false;
   state.listCursor = null;
@@ -333,7 +344,7 @@ function replyTarget(contact) {
 }
 
 function contentFor(content, type) {
-  return content || messageTypeLabels[type] || "Mensagem";
+  return content || messageTypeLabels[type] || "Conteúdo indisponível";
 }
 
 function renderConversations() {
@@ -436,8 +447,12 @@ function updateComposer() {
 
 function openConversation(contact, focus = "title") {
   if (state.active?.contact.key !== contact.key) {
-    state.active?.request?.abort();
-    state.active = { contact, records: new Map(), cursor: null, loaded: false, request: null, labels: [], labelIds: [] };
+    releaseThread(state.active);
+    state.active = {
+      contact, records: new Map(), views: new Map(), attachments: new Map(), cache: new Map(),
+      cacheBytes: 0, previewQueue: new Set(), previewsLoading: 0,
+      cursor: null, loaded: false, request: null, labels: [], labelIds: [],
+    };
     ui.messages.replaceChildren();
     ui.log.scrollTop = 0;
     ui.older.hidden = true;
@@ -461,6 +476,18 @@ function openConversation(contact, focus = "title") {
   if (focus === "draft" && replyTarget(contact) && !ui.draft.disabled) ui.draft.focus();
   else ui.title.focus({ preventScroll: true });
   if (!state.active.loaded) void loadMessages();
+}
+
+function releaseThread(thread) {
+  if (!thread) return;
+  thread.request?.abort();
+  thread.imageObserver?.disconnect();
+  thread.previewQueue.clear();
+  for (const attachment of thread.attachments.values()) {
+    attachment.controller?.abort();
+    clearAttachment(thread, attachment);
+  }
+  thread.attachments.clear();
 }
 
 function customerLabelsPath(thread) {
@@ -508,24 +535,327 @@ async function loadCustomerLabels(thread, edit = false) {
   }
 }
 
+function mimeName(value) {
+  return typeof value === "string" ? value.split(";", 1)[0].trim().toLowerCase() : "";
+}
+
+function attachmentMode(type, mime) {
+  if (["IMAGE", "STICKER"].includes(type) && imageTypes.has(mime)) return "image";
+  if (["AUDIO", "VOICE", "PTT"].includes(type) && audioTypes.has(mime)) return "audio";
+  if (type === "VIDEO" && videoTypes.has(mime)) return "video";
+  return "download";
+}
+
+function downloadName(value, type) {
+  const clean = typeof value === "string" ? value.replace(/[\/\\<>:"|?*\u0000-\u001f\u007f]/g, "_").trim() : "";
+  const extensions = { IMAGE: ".img", AUDIO: ".audio", PTT: ".audio", VOICE: ".audio", VIDEO: ".video", STICKER: ".webp" };
+  return clean.slice(0, 120) || "anexo" + (extensions[type] || "");
+}
+
+function attachmentDetails(info) {
+  const size = Number(info.size);
+  const length = Math.floor(Number(info.duration));
+  const details = [];
+  if (Number.isFinite(size) && size > 0) {
+    const mb = size >= 1024 * 1024;
+    const count = Math.round(size / (mb ? 1024 * 1024 : 1024) * 10) / 10;
+    details.push(count.toLocaleString("pt-BR") + (mb ? " MB" : " KB"));
+  }
+  if (Number.isSafeInteger(length) && length > 0) {
+    details.push(`${Math.floor(length / 60)}:${String(length % 60).padStart(2, "0")}`);
+  }
+  return details.join(" · ");
+}
+
+function clearAttachment(thread, attachment) {
+  const asset = attachment.asset;
+  if (!asset) return;
+  attachment.preview.querySelectorAll("audio, video").forEach(node => node.pause());
+  URL.revokeObjectURL(asset.url);
+  thread.cache.delete(attachment.id);
+  thread.cacheBytes -= asset.size;
+  attachment.asset = null;
+  attachment.preview.replaceChildren();
+  attachment.button.hidden = false;
+}
+
+function renderAttachment(thread, attachment, blob, mode) {
+  while (thread.cache.size && (thread.cache.size >= maxCachedAttachments || thread.cacheBytes + blob.size > cacheLimit)) {
+    clearAttachment(thread, thread.cache.values().next().value);
+  }
+  const url = URL.createObjectURL(blob);
+  attachment.asset = { size: blob.size, url };
+  thread.cache.set(attachment.id, attachment);
+  thread.cacheBytes += blob.size;
+  let element;
+  let imageLink;
+  if (mode === "image") {
+    element = make("img", "conversation-media-image");
+    element.src = url;
+    element.decoding = "async";
+    element.alt = attachment.caption || attachment.label;
+    imageLink = make("a", "conversation-media-open");
+    imageLink.href = url;
+    imageLink.target = "_blank";
+    imageLink.rel = "noopener noreferrer";
+    imageLink.setAttribute("aria-label", "Abrir visualização");
+    imageLink.append(element);
+  } else if (mode === "download") {
+    element = make("a", "button button-secondary", "Baixar " + attachment.label.toLowerCase());
+    element.href = url;
+    element.download = attachment.fileName;
+  } else {
+    element = make(mode, "conversation-media-player");
+    element.controls = true;
+    element.preload = "metadata";
+    element.playsInline = true;
+    element.src = url;
+    element.setAttribute("aria-label", attachment.label);
+  }
+  element.addEventListener("error", () => {
+    if (state.active !== thread || attachment.asset?.url !== url) return;
+    attachment.preview.replaceChildren();
+    const link = make("a", "button button-secondary", "Baixar arquivo");
+    link.href = url;
+    link.download = attachment.fileName;
+    attachment.preview.append(link);
+    note(attachment.status, "Prévia indisponível neste navegador.");
+  }, { once: true });
+  attachment.preview.replaceChildren(imageLink ?? element);
+  attachment.button.hidden = true;
+}
+
+async function readAttachment(response, mimeType, limit) {
+  if (Number(response.headers.get("Content-Length")) > limit) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error("ATTACHMENT_TOO_LARGE");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("ATTACHMENT_EMPTY");
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw new Error("ATTACHMENT_TOO_LARGE");
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  if (size === 0) throw new Error("ATTACHMENT_EMPTY");
+  return new Blob(chunks, { type: mimeType });
+}
+
+async function loadAttachment(thread, attachment, automatic = false) {
+  if (state.active !== thread || attachment.controller || attachment.asset) return;
+  thread.imageObserver?.unobserve(attachment.container);
+  const controller = new AbortController();
+  attachment.controller = controller;
+  attachment.button.disabled = true;
+  note(attachment.status, "Carregando…");
+  const key = encodeURIComponent(thread.contact.key);
+  const path = `/api/admin/conversations/${key}/messages/${encodeURIComponent(attachment.id)}/media`;
+  const current = () => state.active === thread && attachment.controller === controller &&
+    thread.attachments.get(attachment.id) === attachment;
+  try {
+    const response = await request(path, { signal: controller.signal, raw: true });
+    const mime = mimeName(response.headers.get("Content-Type"));
+    const mode = attachmentMode(attachment.type, mime);
+    const limit = automatic ? previewLimit : attachmentLimit;
+    const blob = await readAttachment(response, mode === "download" ? "application/octet-stream" : mime, limit);
+    if (!current()) return;
+    renderAttachment(thread, attachment, blob, mode);
+    note(attachment.status);
+  } catch (error) {
+    if (!current() || error.name === "AbortError") return;
+    const message = error.message === "ATTACHMENT_TOO_LARGE"
+      ? automatic ? "Use o botão para carregar a imagem." : "O arquivo excede o limite de visualização."
+      : "Anexo indisponível. Tente novamente.";
+    note(attachment.status, message, automatic ? "" : "error");
+  } finally {
+    if (current()) {
+      attachment.controller = null;
+      attachment.button.disabled = false;
+    }
+  }
+}
+
+function observeImage(thread, attachment) {
+  if (typeof IntersectionObserver !== "function") return;
+  thread.imageObserver ??= new IntersectionObserver(entries => {
+    if (state.active !== thread) return;
+    for (const visible of entries) {
+      if (!visible.isIntersecting) continue;
+      const item = thread.attachments.get(visible.target.dataset.attachmentId);
+      if (item?.container === visible.target) {
+        thread.imageObserver.unobserve(item.container);
+        thread.previewQueue.add(item);
+      }
+    }
+    loadImagePreviews(thread);
+  }, { root: ui.log, rootMargin: "72px" });
+  thread.imageObserver.observe(attachment.container);
+}
+
+function loadImagePreviews(thread) {
+  while (state.active === thread && thread.previewsLoading < 2 && thread.previewQueue.size) {
+    const item = thread.previewQueue.values().next().value;
+    thread.previewQueue.delete(item);
+    thread.previewsLoading += 1;
+    void loadAttachment(thread, item, true).finally(() => {
+      thread.previewsLoading -= 1;
+      loadImagePreviews(thread);
+    });
+  }
+}
+
+function createAttachment(thread, message, type, caption) {
+  const info = message.media;
+  const id = String(message.id);
+  const label = messageTypeLabels[type];
+  const container = make("div", "conversation-media");
+  container.dataset.attachmentId = id;
+  const heading = make("p", "conversation-media-title", type === "DOCUMENT" && info.file_name ? info.file_name : label);
+  const details = [type === "DOCUMENT" ? mimeName(info.mime_type) : "", attachmentDetails(info)].filter(Boolean).join(" · ");
+  const preview = make("div", "conversation-media-preview");
+  const button = make("button", "button button-secondary", type === "DOCUMENT" ? "Preparar download" : "Carregar " + label.toLowerCase());
+  const status = make("p", "conversation-note");
+  status.setAttribute("role", "status");
+  button.type = "button";
+  container.append(heading);
+  if (details) container.append(make("p", "conversation-media-detail", details));
+  container.append(preview, button, status);
+  const attachment = { id, type, label, fileName: downloadName(info.file_name, type), caption, container, preview, button, status };
+  thread.attachments.set(id, attachment);
+  button.addEventListener("click", () => void loadAttachment(thread, attachment));
+  const size = Number(info.size);
+  if (attachmentMode(type, mimeName(info.mime_type)) === "image" && (!Number.isFinite(size) || size <= previewLimit)) {
+    observeImage(thread, attachment);
+  }
+  return container;
+}
+
+function appendContact(container, contact) {
+  if (typeof contact.name === "string" && contact.name) {
+    container.append(make("strong", "conversation-media-title", contact.name));
+  }
+  for (const phone of Array.isArray(contact.phones) ? contact.phones : []) {
+    if (typeof phone !== "string" || !/^[+\d][\d ().-]{4,30}$/.test(phone)) continue;
+    const digits = phone.replace(/[^\d+]/g, "");
+    if (digits.length < 5) continue;
+    const link = make("a", "conversation-contact-phone", phone);
+    link.href = "tel:" + digits;
+    container.append(link);
+  }
+}
+
+function appendLocation(container, location) {
+  for (const field of ["name", "address"]) {
+    if (typeof location[field] === "string" && location[field]) {
+      container.append(make("p", "conversation-message-text", location[field]));
+    }
+  }
+  const latitude = location.latitude;
+  const longitude = location.longitude;
+  if (latitude == null || longitude == null || latitude === "" || longitude === "" ||
+      !Number.isFinite(Number(latitude)) || !Number.isFinite(Number(longitude)) ||
+      Math.abs(Number(latitude)) > 90 || Math.abs(Number(longitude)) > 180) return;
+  const coords = new URLSearchParams({ query: `${Number(latitude)},${Number(longitude)}`, api: "1" });
+  container.append(make("p", "conversation-media-detail", `${Number(latitude).toFixed(6)}, ${Number(longitude).toFixed(6)}`));
+  const link = make("a", "conversation-contact-phone", "Abrir no mapa");
+  link.href = "https://www.google.com/maps/search/?" + coords;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  container.append(link);
+}
+
+function renderMessageBody(thread, view, message) {
+  const id = String(message.id);
+  const oldAttachment = thread.attachments.get(id);
+  if (oldAttachment) {
+    thread.imageObserver?.unobserve(oldAttachment.container);
+    thread.previewQueue.delete(oldAttachment);
+    oldAttachment.controller?.abort();
+    clearAttachment(thread, oldAttachment);
+    thread.attachments.delete(id);
+  }
+  const details = message.details || {};
+  const messageType = String(message.message_type || "").toUpperCase();
+  const mediaType = String(message.media?.media_type || "").toUpperCase();
+  const attachmentType = attachmentTypes.has(messageType) ? messageType : mediaType;
+  const bodyText = message.content === details.fileName || message.content === message.media?.file_name ? "" : message.content;
+  const caption = [details.caption, message.media?.caption, bodyText].find(value => typeof value === "string" && value.trim());
+  const isAttachment = attachmentTypes.has(attachmentType);
+  view.body.replaceChildren();
+  if (isAttachment && message.media) {
+    view.body.append(createAttachment(thread, message, attachmentType, caption));
+    if (caption) view.body.append(make("p", "conversation-message-text", caption));
+  } else if (messageType === "CONTACT" && (details.contact || details.contacts?.length)) {
+    view.body.append(make("p", "conversation-media-title", messageTypeLabels.CONTACT));
+    const contacts = Array.isArray(details.contacts) && details.contacts.length ? details.contacts : [details.contact];
+    for (const contact of contacts) {
+      if (!contact) continue;
+      const contactCard = make("div", "conversation-contact-card");
+      appendContact(contactCard, contact);
+      view.body.append(contactCard);
+    }
+  } else if (messageType === "LOCATION" && details.location) {
+    view.body.append(make("p", "conversation-media-title", details.location.live ? "Localização em tempo real" : messageTypeLabels.LOCATION));
+    appendLocation(view.body, details.location);
+  } else {
+    view.body.append(make("p", "conversation-message-text", contentFor(message.content || caption, messageType)));
+    if (isAttachment) view.body.append(make("p", "conversation-media-detail", "Anexo indisponível."));
+  }
+}
+
+function messageSignature(message) {
+  return JSON.stringify([message.message_type, message.content, message.details, message.media]);
+}
+
+function timestampFor(message) {
+  return message.direction === "OUTBOUND"
+    ? message.sent_at || message.created_at
+    : message.received_at || message.created_at;
+}
+
 function renderMessages(thread, { more = false, first = false } = {}) {
   const previousHeight = ui.log.scrollHeight;
   const previousTop = ui.log.scrollTop;
   const atBottom = previousHeight - previousTop - ui.log.clientHeight < 70;
   const messages = [...thread.records.values()].sort((a, b) => compareIds(a.id, b.id));
-  const fragment = document.createDocumentFragment();
+  const nodes = [];
   let lastDay;
   for (const message of messages) {
-    const timestamp = message.received_at || message.sent_at || message.created_at;
+    const timestamp = timestampFor(message);
     const date = asDate(timestamp);
     const day = date?.toDateString();
-    if (date && day !== lastDay) fragment.append(make("li", "conversation-message-day", longDate.format(date)));
+    if (date && day !== lastDay) nodes.push(make("li", "conversation-message-day", longDate.format(date)));
     lastDay = day;
     const outbound = message.direction === "OUTBOUND";
-    const entry = make("li", outbound ? "conversation-message conversation-message--outbound" : "conversation-message");
-    const direction = make("span", "conversation-visually-hidden", outbound ? "Enviada: " : "Recebida: ");
-    const text = make("p", "conversation-message-text", contentFor(message.content, message.message_type));
-    const meta = make("div", "conversation-message-meta");
+    const id = String(message.id);
+    let view = thread.views.get(id);
+    if (!view) {
+      const entry = make("li", outbound ? "conversation-message conversation-message--outbound" : "conversation-message");
+      const direction = make("span", "conversation-visually-hidden", outbound ? "Enviada: " : "Recebida: ");
+      const body = make("div", "conversation-message-body");
+      const meta = make("div", "conversation-message-meta");
+      entry.append(direction, body, meta);
+      view = { entry, body, meta };
+      thread.views.set(id, view);
+    }
+    const signature = messageSignature(message);
+    if (signature !== view.signature) {
+      renderMessageBody(thread, view, message);
+      view.signature = signature;
+    }
+    const { meta } = view;
+    meta.replaceChildren();
     if (date) {
       const time = make("time", "", clock.format(date));
       time.dateTime = timestamp;
@@ -535,10 +865,17 @@ function renderMessages(thread, { more = false, first = false } = {}) {
       meta.dataset.status = message.status;
       meta.append(make("span", "", messageStatusLabels[message.status]));
     }
-    entry.append(direction, text, meta);
-    fragment.append(entry);
+    nodes.push(view.entry);
   }
-  ui.messages.replaceChildren(fragment);
+  const retained = new Set(nodes);
+  for (const node of [...ui.messages.children]) {
+    if (!retained.has(node)) node.remove();
+  }
+  let position = ui.messages.firstElementChild;
+  for (const node of nodes) {
+    if (node === position) position = position.nextElementSibling;
+    else ui.messages.insertBefore(node, position);
+  }
   if (more) ui.log.scrollTop = previousTop + ui.log.scrollHeight - previousHeight;
   else if (first || atBottom) ui.log.scrollTop = ui.log.scrollHeight;
 }
@@ -567,7 +904,8 @@ async function loadMessages({ more = false, quiet = false } = {}) {
     for (const message of data.messages) {
       const id = String(message.id);
       const previous = thread.records.get(id);
-      if (!previous || previous.status !== message.status || previous.content !== message.content) changed = true;
+      if (!previous || previous.status !== message.status || timestampFor(previous) !== timestampFor(message) ||
+          messageSignature(previous) !== messageSignature(message)) changed = true;
       thread.records.set(id, message);
     }
     ui.older.hidden = !thread.cursor;
@@ -778,6 +1116,7 @@ ui.list.addEventListener("click", (event) => {
 ui.moreConversations.addEventListener("click", () => void loadConversations({ more: true }));
 ui.older.addEventListener("click", () => void loadMessages({ more: true }));
 ui.back.addEventListener("click", () => {
+  ui.messages.querySelectorAll("audio, video").forEach(node => node.pause());
   ui.workspace.dataset.view = "list";
   const selected = ui.list.querySelector('[aria-pressed="true"]');
   (selected || ui.search).focus({ preventScroll: true });

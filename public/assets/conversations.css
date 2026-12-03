@@ -446,6 +446,42 @@
   white-space: pre-wrap;
 }
 
+.conversation-message-body {
+  display: grid;
+  min-width: 0;
+  gap: .35rem;
+}
+
+.conversation-media {
+  display: grid;
+  min-width: 0;
+  justify-items: start;
+  gap: .35rem;
+}
+
+.conversation-media-title,
+.conversation-media-detail {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.conversation-media-title { font-size: .86rem; font-weight: 700; }
+.conversation-media-detail { color: var(--conversation-muted); font-size: .75rem; }
+.conversation-media-preview { min-width: 0; max-width: 100%; }
+.conversation-media-preview:empty { display: none; }
+.conversation-media .button { min-block-size: 36px; padding: 6px 10px; font-size: .78rem; }
+.conversation-media .conversation-note { margin: 0; }
+.conversation-media-image,
+.conversation-media-player {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: min(48dvh, 22rem);
+  border-radius: .4rem;
+}
+.conversation-media-player { inline-size: min(17rem, 65vw); }
+.conversation-contact-card { display: grid; gap: .2rem; }
+.conversation-contact-phone { justify-self: start; overflow-wrap: anywhere; font-size: .84rem; }
+
 .conversation-message-meta {
   display: flex;
   flex-wrap: wrap;

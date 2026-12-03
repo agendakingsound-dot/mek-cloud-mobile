@@ -1,6 +1,7 @@
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   isHostedLidUser,
   isLidUser,
   jidDecode,
@@ -8,6 +9,9 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
+import { Agent } from "undici";
+import { MAX_MEDIA_BYTES } from "./media-storage.js";
+import { extractMessageContent, providerMessageTime, safeWhatsAppMediaUrl } from "./whatsapp-message.js";
 
 const logger = pino({ level: "silent" });
 // A versão incluída no Baileys rc14 recebe 405 antes do QR. Esta revisão foi
@@ -119,23 +123,57 @@ function summarizeKey(key = {}) {
   };
 }
 
-function extractMessageContent(message) {
-  const content = message?.message || {};
+const historyTypes = new Set(["TEXT", "IMAGE", "VIDEO", "DOCUMENT", "AUDIO", "PTT", "STICKER", "CONTACT", "LOCATION"]);
+const mediaAgent = new Agent({ connections: 4, headersTimeout: 15000, bodyTimeout: 20000,
+  maxResponseSize: MAX_MEDIA_BYTES + 64 * 1024 });
 
-  if (content.conversation) return { type: "TEXT", text: content.conversation };
-  if (content.extendedTextMessage?.text) return { type: "TEXT", text: content.extendedTextMessage.text };
-  if (content.imageMessage) return { type: "IMAGE", text: content.imageMessage.caption || null };
-  if (content.videoMessage) return { type: "VIDEO", text: content.videoMessage.caption || null };
-  if (content.documentMessage) return { type: "DOCUMENT", text: content.documentMessage.fileName || null };
-  if (content.audioMessage) return { type: "AUDIO", text: null };
-  if (content.stickerMessage) return { type: "STICKER", text: null };
-  if (content.contactMessage) return { type: "CONTACT", text: content.contactMessage.displayName || null };
-  if (content.locationMessage) return { type: "LOCATION", text: null };
-  if (content.buttonsResponseMessage?.selectedDisplayText) return { type: "TEXT", text: content.buttonsResponseMessage.selectedDisplayText };
-  if (content.listResponseMessage?.title) return { type: "TEXT", text: content.listResponseMessage.title };
-
-  const firstType = Object.keys(content)[0] || "UNKNOWN";
-  return { type: String(firstType).replace(/Message$/, "").toUpperCase(), text: null };
+async function openBaileysAttachment(packet, callerSignal) {
+  const deadline = AbortSignal.timeout(45000);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline;
+  signal.throwIfAborted();
+  let fault;
+  let attachment;
+  const dispatcher = {
+    dispatch(options, handler) {
+      if (signal.aborted || options.method !== "GET" || !safeWhatsAppMediaUrl(options.origin)) {
+        handler.onError(signal.aborted ? signal.reason : new Error("WHATSAPP_MEDIA_ORIGIN_BLOCKED"));
+        return false;
+      }
+      let abortRequest;
+      let bodyStarted = false;
+      const detach = () => { if (abortRequest) signal.removeEventListener("abort", abortRequest); };
+      return mediaAgent.dispatch({ ...options, maxRedirections: 0 }, {
+        onConnect(abort, context) {
+          abortRequest = () => abort(signal.reason);
+          handler.onConnect(abort, context);
+          if (signal.aborted) abortRequest();
+          else signal.addEventListener("abort", abortRequest, { once: true });
+        },
+        onHeaders(status, ...rest) {
+          bodyStarted = status >= 200 && status < 300;
+          return handler.onHeaders(status, ...rest);
+        },
+        onData(chunk) { return handler.onData(chunk); },
+        onComplete(trailers) { detach(); handler.onComplete(trailers); },
+        onError(error) {
+          detach();
+          if (!bodyStarted) return handler.onError(error);
+          // rc14 pipes the fetch body internally without forwarding its errors.
+          // End that source cleanly and propagate the fault on the returned stream.
+          fault = error;
+          attachment?.destroy(error);
+          handler.onComplete([]);
+        },
+      });
+    },
+  };
+  attachment = await downloadMediaMessage(packet, "stream", { options: { dispatcher } });
+  attachment.on("error", () => {});
+  if (fault || signal.aborted) {
+    attachment.destroy();
+    throw fault ?? signal.reason;
+  }
+  return attachment;
 }
 
 function mapDeliveryStatus(status) {
@@ -455,12 +493,13 @@ export class WhatsAppManager {
         });
       }
 
-      if (!this.messageStore || type !== "notify") return;
+      if (!this.messageStore || !["notify", "append"].includes(type)) return;
 
       for (const message of messages || []) {
         const key = message?.key;
         const remoteJid = key?.remoteJid;
-        if (!remoteJid || key.fromMe) continue;
+        const direction = key?.fromMe ? "OUTBOUND" : "INBOUND";
+        if (!remoteJid || !message.message || ((type === "append" || direction === "OUTBOUND") && !key.id)) continue;
 
         let phone = getAccountPhone(remoteJid) ?? getAccountPhone(key.remoteJidAlt);
         if (!phone && (isLidUser(remoteJid) || isHostedLidUser(remoteJid))) {
@@ -473,14 +512,24 @@ export class WhatsAppManager {
         }
         if (currentGeneration !== this.generation) return;
 
-        const extracted = extractMessageContent(message);
+        const extracted = extractMessageContent(message, (packet, signal) => {
+          if (currentGeneration !== this.generation) throw new Error("WHATSAPP_MEDIA_SESSION_CHANGED");
+          return openBaileysAttachment(packet, signal);
+        });
+        if ((type === "append" || direction === "OUTBOUND") && !historyTypes.has(extracted.type)) continue;
+        const timestamp = providerMessageTime(message.messageTimestamp);
         try {
           await this.messageStore.recordInbound({
             remoteJid,
             phone,
+            direction,
+            notifyInbound: type === "notify",
             whatsappMessageId: key.id || null,
             messageType: extracted.type,
             content: extracted.text,
+            details: extracted.details,
+            media: extracted.media,
+            occurredAt: timestamp?.occurredAt ?? null,
             rawPayload: {
               key: {
                 id: key.id || null,
@@ -488,8 +537,9 @@ export class WhatsAppManager {
                 remoteJidAlt: key.remoteJidAlt || null,
                 participant: key.participant || null,
               },
-              pushName: message.pushName || null,
-              messageTimestamp: message.messageTimestamp || null,
+              pushName: direction === "INBOUND" && typeof message.pushName === "string"
+                ? message.pushName.replace(/\0/g, "").slice(0, 120).toWellFormed() : null,
+              messageTimestamp: timestamp?.seconds ?? null,
               sessionId: this.authStore.sessionId,
             },
           });

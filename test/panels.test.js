@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { createMediaStorage } from "../media-storage.js";
+import { MessageStore } from "../message-store.js";
 
 const { Pool } = pg;
 const databaseUrl = process.env.MEK_TEST_DATABASE_URL;
@@ -55,6 +60,8 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
   let child;
   let childExit;
   let childLogs = "";
+  const mediaDirectory = await mkdtemp(join(tmpdir(), "mek-panels-media-"));
+  t.after(() => rm(mediaDirectory, { recursive: true, force: true }));
 
   t.after(async () => {
     try {
@@ -99,6 +106,7 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       ADMIN_TOKEN: adminToken,
       API_TOKEN: apiToken,
       MEK_DRY_RUN: "1",
+      MEK_MEDIA_DIR: mediaDirectory,
       WHATSAPP_PHONE_NUMBER: "",
       WHATSAPP_SESSION_ID: schema,
       META_APP_SECRET: "panels-webhook-signature-fixture",
@@ -369,6 +377,90 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
       assert.equal(primaryLeads.leads.some(lead => lead.phone === "12025550112"), false);
       const [, secondaryLeads] = await call("/leads", "GET", undefined, selection);
       assert.equal(secondaryLeads.leads[0].phone, "12025550112");
+    });
+    await t.test("conversas preservam texto e protegem anexos por conta e conversa", async () => {
+      const phone = "12025550201";
+      const jid = `${phone}@s.whatsapp.net`;
+      let notifications = 0;
+      const store = new MessageStore(pool, { mediaStorage: createMediaStorage({ directory: mediaDirectory }),
+        onInbound: () => { notifications += 1; } });
+      const created = await request("/api/admin/accounts", {
+        method: "POST", headers: { ...adminHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Mídia isolada", phone: "+12025550202" }),
+      });
+      assert.equal(created.status, 201);
+      const { account: secondary } = await created.json();
+      const otherStore = new MessageStore(pool, {
+        accountId: secondary.id, mediaStorage: createMediaStorage({ directory: mediaDirectory }),
+      });
+      const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nBUAAAAASUVORK5CYII=", "base64");
+      let downloads = 0;
+      const input = {
+        remoteJid: jid, phone, whatsappMessageId: "same-provider-photo",
+        messageType: "IMAGE", content: "Legenda preservada", occurredAt: "2026-01-02T06:31:00.000Z",
+        media: {
+          mediaType: "IMAGE", mimeType: "image/png", fileName: "foto.png", declaredSize: bytes.length,
+          download: async () => { downloads += 1; return bytes; },
+        },
+      };
+      const [first, duplicate, other] = await Promise.all([
+        store.recordInbound(input), store.recordInbound(input), otherStore.recordInbound(input),
+      ]);
+      assert.ok(first || duplicate);
+      assert.ok(!first || !duplicate);
+      assert.equal(downloads, 2);
+      const imageId = (first ?? duplicate).id;
+      const old = await store.recordInbound({
+        remoteJid: jid, phone, whatsappMessageId: "older-wrapper", messageType: "EPHEMERAL",
+        rawPayload: { message: { ephemeralMessage: { message: { extendedTextMessage: { text: "Texto recuperado" } } } },
+          privateMarker: "não retornar" },
+      });
+      await store.recordInbound({
+        remoteJid: jid, phone, whatsappMessageId: "older-audio", messageType: "AUDIO",
+      });
+      const incomingArchive = { remoteJid: jid, phone, whatsappMessageId: "provider-backfill", notifyInbound: false };
+      const archived = await store.recordInbound({ ...incomingArchive, messageType: "UNKNOWN" });
+      await store.recordInbound({ ...incomingArchive, messageType: "TEXT", content: "Restaurado pelo WhatsApp" });
+      await store.recordInbound({ ...incomingArchive, messageType: "TEXT", content: "Não sobrescrever original" });
+      const outbound = {
+        remoteJid: jid, phone, whatsappMessageId: "sent-on-phone", messageType: "TEXT",
+        direction: "OUTBOUND", content: "Enviado pelo celular", occurredAt: "2026-01-02T06:32:00.000Z",
+      };
+      await store.recordInbound(outbound);
+      assert.equal(await store.recordInbound(outbound), null);
+      const base = "/api/admin/conversations/" + encodeURIComponent("phone:" + phone) + "/messages";
+      const response = await request(base, { headers: adminHeaders });
+      assert.equal(response.status, 200);
+      const payload = await response.text();
+      assert.doesNotMatch(payload, /raw_payload|object_key|privateMarker/);
+      const { messages } = JSON.parse(payload);
+      const image = messages.find(message => message.id === imageId);
+      assert.equal(image.content, input.content);
+      assert.equal(image.received_at, input.occurredAt);
+      assert.equal(image.media.mime_type, "image/png");
+      assert.equal(image.media.size, bytes.length);
+      assert.equal(messages.find(message => message.id === old.id).content, "Texto recuperado");
+      assert.equal(messages.find(message => message.id === archived.id).content, "Restaurado pelo WhatsApp");
+      assert.equal(notifications, 3);
+      assert.deepEqual(messages.filter(message => message.message_type === "AUDIO").map(message => message.media ?? null), [null]);
+      assert.deepEqual(messages.filter(message => message.direction === "OUTBOUND").map(message => message.content), [outbound.content]);
+      assert.deepEqual((await pool.query("SELECT content,message_type FROM mek_whatsapp_messages WHERE id=$1", [old.id])).rows,
+        [{ content: null, message_type: "EPHEMERAL" }]);
+
+      const path = base + "/" + imageId + "/media";
+      assert.equal((await request(path)).status, 401);
+      assert.equal((await request(path, { headers: apiHeaders })).status, 401);
+      const otherHeaders = { ...adminHeaders, "X-MEK-Account": secondary.id };
+      assert.equal((await request(path, { headers: otherHeaders })).status, 404);
+      assert.equal((await request(path.replace(phone, "12025550209"), { headers: adminHeaders })).status, 404);
+      const file = await request(path, { headers: adminHeaders });
+      assert.equal(file.status, 200);
+      assert.equal(file.headers.get("content-type"), "image/png");
+      assert.equal(file.headers.get("x-content-type-options"), "nosniff");
+      assert.match(file.headers.get("cache-control"), /no-store/);
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), bytes);
+      const otherHistory = await request(base, { headers: otherHeaders });
+      assert.deepEqual((await otherHistory.json()).messages.map(message => message.id), [other.id]);
     });
   } catch (error) {
     if (childLogs) t.diagnostic(childLogs);

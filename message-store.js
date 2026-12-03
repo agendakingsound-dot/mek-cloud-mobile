@@ -1,5 +1,7 @@
 import crypto from "crypto";
 import { IdentityResolver, parseIdentity, PHONE_JID_PATTERN, PHONE_PATTERN } from "./identity-resolver.js";
+import { createMediaStorage } from "./media-storage.js";
+import { extractMessageContent } from "./whatsapp-message.js";
 
 const DELIVERY_PROGRESS = ["PENDING", "SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"];
 export const conversationRows = accountParam => `
@@ -26,6 +28,12 @@ export const conversationRows = accountParam => `
     SELECT *, COALESCE('phone:' || contact_phone, 'jid:' || lid || '@lid', 'jid:' || remote_jid) AS conversation_key
     FROM identity
   )`;
+
+const conversationTarget = `target AS (
+  SELECT conversation_key FROM chat_messages
+  WHERE conversation_key=$1 OR 'jid:' || remote_jid=$1 OR 'jid:' || lid || '@lid'=$1
+  ORDER BY id DESC LIMIT 1
+)`;
 
 export async function ensureMessagingAccountsSchema(pool) {
   const identity = new IdentityResolver(pool, "primary");
@@ -69,7 +77,24 @@ export async function ensureMessagingAccountsSchema(pool) {
         ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'primary' REFERENCES mek_accounts(id),
         ADD COLUMN IF NOT EXISTS customer_id bigint,
         ADD COLUMN IF NOT EXISTS chat_id bigint,
-        ADD COLUMN IF NOT EXISTS lid text;
+        ADD COLUMN IF NOT EXISTS lid text,
+        ADD COLUMN IF NOT EXISTS message_details jsonb NOT NULL DEFAULT '{}';
+      CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_id
+        ON mek_whatsapp_messages(account_id,id);
+      CREATE TABLE IF NOT EXISTS mek_message_media (
+        account_id text NOT NULL,
+        message_id bigint NOT NULL,
+        object_key text NOT NULL,
+        mime_type text NOT NULL,
+        file_name text,
+        size integer NOT NULL CHECK (size > 0),
+        duration double precision,
+        caption text,
+        media_type text NOT NULL,
+        sha256 text NOT NULL,
+        PRIMARY KEY (account_id,message_id),
+        FOREIGN KEY (account_id,message_id) REFERENCES mek_whatsapp_messages(account_id,id) ON DELETE CASCADE
+      );
       CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_request
         ON mek_whatsapp_messages(account_id,request_id);
       CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_provider_id
@@ -144,10 +169,11 @@ export function generateRequestId() {
 }
 
 export class MessageStore {
-  constructor(pool, { accountId = "primary", onInbound } = {}) {
+  constructor(pool, { accountId = "primary", onInbound, mediaStorage = createMediaStorage() } = {}) {
     this.pool = pool;
     this.accountId = accountId;
     this.onInbound = onInbound;
+    this.mediaStorage = mediaStorage;
     this.identity = new IdentityResolver(pool, accountId);
   }
 
@@ -250,40 +276,81 @@ export class MessageStore {
     return row || null;
   }
 
-  async recordInbound({ remoteJid, phone, whatsappMessageId, messageType, content, rawPayload, occurredAt }) {
-    const record = await this.identity.transaction(async client => {
+  async recordInbound({ remoteJid, phone, whatsappMessageId, messageType, content, rawPayload, occurredAt,
+    direction = "INBOUND", notifyInbound = true, details = {}, media = null }) {
+    const outbound = direction === "OUTBOUND";
+    const storedDetails = JSON.stringify(details);
+    const recoverable = Boolean(content) || storedDetails !== "{}";
+    const { record, messageId } = await this.identity.transaction(async client => {
       await this.identity.lock(client);
       const result = await client.query(
         `INSERT INTO mek_whatsapp_messages
-          (account_id,direction,remote_jid,phone,whatsapp_message_id,message_type,content,status,raw_payload,received_at,created_at,updated_at)
-         VALUES ($8,'INBOUND',$1,$2,$3,$4,$5,'RECEIVED',$6::jsonb,COALESCE($7::timestamptz,NOW()),NOW(),NOW())
+          (account_id,direction,remote_jid,phone,whatsapp_message_id,message_type,content,status,raw_payload,
+           received_at,sent_at,created_at,updated_at,message_details)
+         VALUES ($8,$9,$1,$2,$3,$4,$5,CASE WHEN $9='OUTBOUND' THEN 'SENT' ELSE 'RECEIVED' END,$6::jsonb,
+           CASE WHEN $9='INBOUND' THEN COALESCE($7::timestamptz,NOW()) END,
+           CASE WHEN $9='OUTBOUND' THEN COALESCE($7::timestamptz,NOW()) END,NOW(),NOW(),$10::jsonb)
          ON CONFLICT (account_id,whatsapp_message_id) DO NOTHING RETURNING *`,
         [
           remoteJid, phone || null, whatsappMessageId || null, messageType || "UNKNOWN", content || null,
-          JSON.stringify(rawPayload || {}), occurredAt || null, this.accountId,
+          JSON.stringify(rawPayload || {}), occurredAt || null, this.accountId, direction, storedDetails,
         ],
       );
       const row = result.rows[0];
-      const identityInput = { phone, name: rawPayload?.pushName, alternateJid: rawPayload?.key?.remoteJidAlt };
-      if (row) return await this.linkMessageIdentityWithClient(client, row.id, remoteJid, identityInput) ?? row;
-      if (whatsappMessageId && (identityInput.alternateJid || phone)) {
+      const identityInput = { phone, name: outbound ? undefined : rawPayload?.pushName, alternateJid: rawPayload?.key?.remoteJidAlt };
+      if (row) {
+        const linked = await this.linkMessageIdentityWithClient(client, row.id, remoteJid, identityInput);
+        return { record: linked ?? row, messageId: row.id };
+      }
+      if (whatsappMessageId && (media || recoverable || (!outbound && (identityInput.alternateJid || phone)))) {
         const { rows: [duplicate] } = await client.query(
           `SELECT id FROM mek_whatsapp_messages WHERE account_id=$1 AND remote_jid=$2
-           AND whatsapp_message_id=$3 AND direction='INBOUND'`,
-          [this.accountId, remoteJid, whatsappMessageId],
+           AND whatsapp_message_id=$3 AND direction=$4`,
+          [this.accountId, remoteJid, whatsappMessageId, direction],
         );
-        if (duplicate) await this.linkMessageIdentityWithClient(client, duplicate.id, remoteJid, identityInput);
+        if (duplicate && !outbound && (identityInput.alternateJid || phone)) {
+          await this.linkMessageIdentityWithClient(client, duplicate.id, remoteJid, identityInput);
+        }
+        if (duplicate && recoverable) {
+          await client.query(`UPDATE mek_whatsapp_messages SET content=COALESCE(content,$3::text),
+            message_type=CASE WHEN content IS NULL AND $3::text IS NOT NULL THEN COALESCE($4::text,message_type) ELSE message_type END,
+            message_details=$5::jsonb || message_details
+            WHERE account_id=$1 AND id=$2 AND ((content IS NULL AND $3::text IS NOT NULL) OR ($5::jsonb || message_details) <> message_details)`,
+          [this.accountId, duplicate.id, content || null, messageType || null, storedDetails]);
+        }
+        return { record: null, messageId: duplicate?.id };
       }
-      return null;
+      return { record: null, messageId: null };
     });
+    const attachment = messageId && media?.download && this.mediaStorage
+      ? this.recordMedia(messageId, media).catch(error => console.error("[MESSAGING][MEDIA_STORE]", error.code || error.name))
+      : null;
     const remote = parseIdentity(remoteJid);
     const phoneKnown = remote?.kind === "PN" || (remote?.kind === "LID" && remote.value !== record?.phone);
-    if (remote && ["PN", "LID"].includes(remote.kind) && record && this.onInbound && !rawPayload?.channel) {
+    if (!outbound && notifyInbound && remote && ["PN", "LID"].includes(remote.kind) && record && this.onInbound && !rawPayload?.channel) {
       try { await this.onInbound({ phone: phoneKnown ? record.phone : null, whatsappMessageId, content,
         rawPayload, occurredAt: record.received_at, message: record }); }
       catch (error) { console.error("[MESSAGING][INBOUND_HOOK]", error.code || error.name); }
     }
+    await attachment;
     return record;
+  }
+
+  async recordMedia(messageId, media) {
+    await this.identity.transaction(async client => {
+      // Lock only this attachment, leaving identity and message receipts free during transfer.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('mek.message.media'), hashtext($1))",
+        [`${this.accountId}:${messageId}`]);
+      const existing = await client.query("SELECT 1 FROM mek_message_media WHERE account_id=$1 AND message_id=$2",
+        [this.accountId, messageId]);
+      if (existing.rowCount) return;
+      const file = await this.mediaStorage.put({ ...media, accountId: this.accountId, messageId });
+      await client.query(`INSERT INTO mek_message_media
+        (account_id,message_id,object_key,mime_type,file_name,size,duration,caption,media_type,sha256)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+      [this.accountId, messageId, file.objectKey, file.mimeType, file.fileName, file.size,
+        file.duration, file.caption, file.mediaType, file.sha256]);
+    });
   }
 
   async recordIdentityMapping(lid, pn) {
@@ -408,21 +475,53 @@ export class MessageStore {
 
   async listConversationMessages(key, { before = null, limit = 50 } = {}) {
     const result = await this.pool.query(
-      `${conversationRows("$4")}, target AS (
-         SELECT conversation_key FROM chat_messages
-         WHERE conversation_key=$1 OR 'jid:' || remote_jid=$1 OR 'jid:' || lid || '@lid'=$1
-         ORDER BY id DESC LIMIT 1
-       )
-       SELECT id, direction, content, message_type, status, created_at, sent_at, received_at
-       FROM chat_messages
-       WHERE conversation_key=(SELECT conversation_key FROM target) AND ($2::bigint IS NULL OR id < $2)
-       ORDER BY id DESC
+      `${conversationRows("$4")}, ${conversationTarget}
+       SELECT cm.id, cm.direction, cm.content, cm.message_type, cm.status, cm.created_at, cm.sent_at, cm.received_at,
+              m.message_details AS details, m.raw_payload,
+              CASE WHEN a.message_id IS NOT NULL THEN jsonb_build_object(
+                'media_type',a.media_type,'mime_type',a.mime_type,'file_name',a.file_name,
+                'size',a.size,'duration',a.duration,'caption',a.caption
+              ) END AS media
+       FROM chat_messages cm
+       JOIN mek_whatsapp_messages m ON (m.account_id,m.id)=(cm.account_id,cm.id)
+       LEFT JOIN mek_message_media a ON (a.account_id,a.message_id)=(cm.account_id,cm.id)
+       WHERE cm.conversation_key=(SELECT conversation_key FROM target) AND ($2::bigint IS NULL OR cm.id < $2)
+       ORDER BY cm.id DESC
        LIMIT $3`,
       [key, before, limit + 1, this.accountId]
     );
-    const messages = result.rows.slice(0, limit);
+    const messages = result.rows.slice(0, limit).map(({ raw_payload, details, media, ...message }) => {
+      const recovered = raw_payload?.message ? extractMessageContent(raw_payload) : null;
+      const visibleDetails = { ...recovered?.details, ...details };
+      const recoveredType = recovered && recovered.type !== "UNKNOWN" ? recovered.type : null;
+      return {
+        ...message,
+        content: message.content ?? recovered?.text ?? null,
+        message_type: media?.media_type ?? recoveredType ?? message.message_type,
+        ...(media ? { media } : {}),
+        ...(Object.keys(visibleDetails).length ? { details: visibleDetails } : {}),
+      };
+    });
     const nextBefore = result.rows.length > limit ? messages.at(-1).id : null;
     return { messages: messages.reverse(), nextBefore };
+  }
+
+  async openConversationMedia(key, messageId) {
+    if (!this.mediaStorage) return null;
+    const { rows: [media] } = await this.pool.query(`${conversationRows("$3")}, ${conversationTarget}
+      SELECT a.object_key,a.mime_type,a.file_name,a.size,a.media_type
+      FROM chat_messages cm
+      JOIN mek_message_media a ON (a.account_id,a.message_id)=(cm.account_id,cm.id)
+      WHERE cm.id=$2 AND cm.conversation_key=(SELECT conversation_key FROM target)`,
+    [key, messageId, this.accountId]);
+    if (!media) return null;
+    const file = await this.mediaStorage.open(this.accountId, media.object_key);
+    if (!file) return null;
+    if (file.size !== media.size) {
+      file.stream.destroy();
+      return null;
+    }
+    return { ...media, stream: file.stream };
   }
 
   async getConversationTarget(key) {

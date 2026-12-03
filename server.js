@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { readFileSync } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { generateMessageIDV2 } from "@whiskeysockets/baileys";
@@ -525,11 +526,13 @@ app.get("/api/admin/conversations", requireAdmin, selectAccount, async (req, res
   }
 });
 
+const conversationKeyPattern = /^(?:phone:[1-9]\d{9,14}|chat:[1-9]\d{0,17}|jid:[^\s/\\]{1,145})$/;
+
 app.get("/api/admin/conversations/:key/messages", requireAdmin, selectAccount, async (req, res) => {
   const { messageStore } = req.mekAccount;
   const page = conversationPage(req.query, 50);
   const key = req.params.key;
-  if (!page || !/^(?:phone:[1-9]\d{9,14}|chat:[1-9]\d{0,17}|jid:[^\s/\\]{1,145})$/.test(key)) {
+  if (!page || !conversationKeyPattern.test(key)) {
     return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
   }
 
@@ -542,6 +545,31 @@ app.get("/api/admin/conversations/:key/messages", requireAdmin, selectAccount, a
   } catch (error) {
     console.error("[CONVERSATIONS][MESSAGES]", error.code || error.name);
     res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
+  }
+});
+
+app.get("/api/admin/conversations/:key/messages/:messageId/media", requireAdmin, selectAccount, async (req, res) => {
+  const { key, messageId } = req.params;
+  if (!conversationKeyPattern.test(key) || !/^[1-9]\d{0,18}$/.test(messageId) || BigInt(messageId) > 9223372036854775807n) {
+    return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
+  }
+  try {
+    const file = await req.mekAccount.messageStore.openConversationMedia(key, messageId);
+    if (!file) return res.status(404).json({ error: "MEDIA_NOT_FOUND" });
+    if (file.media_type === "DOCUMENT") res.attachment(file.file_name || "arquivo");
+    res.set({
+      "Content-Type": file.mime_type,
+      "Content-Length": String(file.size),
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "X-Content-Type-Options": "nosniff",
+    });
+    await pipeline(file.stream, res);
+  } catch (error) {
+    if (res.destroyed) return;
+    console.error("[CONVERSATIONS][MEDIA]", error.code || error.name);
+    if (res.headersSent) return res.destroy();
+    res.status(503).json({ error: "MEDIA_UNAVAILABLE" });
   }
 });
 
@@ -711,8 +739,9 @@ app.use("/api/admin", operationsRouter({
 app.use("/assets", express.static(fileURLToPath(new URL("./public/assets/", import.meta.url)), { index: false }));
 
 function sendPanel(file, res) {
+  const mediaSources = file === "conversations.html" ? " blob:; media-src 'self' blob:" : "";
   res.set("Content-Security-Policy",
-    "default-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+    `default-src 'self'; img-src 'self' data:${mediaSources}; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`);
   res.set("X-Content-Type-Options", "nosniff");
   res.set("Referrer-Policy", "no-referrer");
   res.set("X-Robots-Tag", "noindex, nofollow");

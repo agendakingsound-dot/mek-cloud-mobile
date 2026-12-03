@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { createCipheriv } from "node:crypto";
 import test from "node:test";
+import { getMediaKeys } from "@whiskeysockets/baileys";
+import { Agent } from "undici";
 import { normalizePhone, phoneToJid } from "../message-store.js";
 import { WhatsAppManager } from "../whatsapp.js";
 
@@ -117,4 +120,68 @@ test("histórico de mensagens recebidas diferencia número de telefone de LID", 
       [unknownLid, null, "desconhecido"],
     ],
   );
+});
+
+test("histórico próprio usa a hora do provedor e reserva o download Baileys até o armazenamento pedir", async t => {
+  const records = [];
+  const remoteJid = "12025550112@s.whatsapp.net";
+  const key = Buffer.alloc(32, 6);
+  const { cipherKey, iv } = await getMediaKeys(key, "image");
+  const encrypt = createCipheriv("aes-256-cbc", cipherKey, iv);
+  const sample = Buffer.from("anexo de teste");
+  const body = Buffer.concat([encrypt.update(sample), encrypt.final(), Buffer.alloc(10)]);
+  let response = "normal";
+  const transport = t.mock.method(Agent.prototype, "dispatch", (options, handler) => {
+    assert.equal(String(options.origin), "https://mmg.whatsapp.net");
+    assert.equal(options.path, "/v/fixture");
+    queueMicrotask(() => {
+      handler.onConnect(error => queueMicrotask(() => handler.onError(error)), {});
+      if (response === "redirect") {
+        handler.onHeaders(302, [Buffer.from("Location"), Buffer.from("https://media.example.test")], () => {}, "Found");
+      } else {
+        handler.onHeaders(200, [], () => {}, "OK");
+        if (response === "stall") return;
+        handler.onData(body);
+      }
+      handler.onComplete([]);
+    });
+    return true;
+  });
+  const { handlers } = await connectedManager({}, {
+    recordInbound: async (record) => { records.push(record); },
+  });
+  const image = { ephemeralMessage: { message: { imageMessage: { mediaKey: key, directPath: "/v/fixture",
+    mimetype: "image/jpeg", caption: "Legenda" } } } };
+  const packet = { key: { id: "history-native-outbound", fromMe: true, remoteJid },
+    message: image, messageTimestamp: 1760000000, pushName: "Nome próprio" };
+  await handlers.get("messages.upsert")({ type: "append", messages: [packet,
+    { ...packet, key: { id: "history-inbound", fromMe: false, remoteJid } }] });
+
+  assert.equal(records.length, 2);
+  const [record, archived] = records;
+  assert.equal(record.direction, "OUTBOUND");
+  assert.equal(archived.direction, "INBOUND");
+  assert.equal(archived.notifyInbound, false);
+  assert.equal(archived.content, "Legenda");
+  assert.equal(record.messageType, "IMAGE");
+  assert.equal(record.occurredAt, "2025-10-09T08:53:20.000Z");
+  assert.equal(record.rawPayload.pushName, null);
+  assert.doesNotMatch(JSON.stringify(record.rawPayload), /mediaKey|directPath|Legenda/);
+  assert.equal(transport.mock.callCount(), 0);
+  const stream = await record.media.download();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  assert.deepEqual(Buffer.concat(chunks), sample);
+
+  const signal = AbortSignal.abort(new Error("fixture-cancelled"));
+  await assert.rejects(record.media.download(signal), /fixture-cancelled/);
+  assert.equal(transport.mock.callCount(), 1);
+  response = "redirect";
+  await assert.rejects(record.media.download(), error => error.cause?.message === "WHATSAPP_MEDIA_ORIGIN_BLOCKED");
+  assert.equal(transport.mock.callCount(), 2);
+  response = "stall";
+  const controller = new AbortController();
+  const stalled = await record.media.download(controller.signal);
+  controller.abort(new Error("fixture-interrupted"));
+  await assert.rejects(stalled.toArray(), /fixture-interrupted/);
 });
