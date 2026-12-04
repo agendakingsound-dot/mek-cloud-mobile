@@ -84,8 +84,13 @@ const previewLimit = 4 * 1024 * 1024;
 const attachmentLimit = 25 * 1024 * 1024;
 const cacheLimit = 48 * 1024 * 1024;
 const maxCachedAttachments = 12;
+const queuedMessageStatuses = {
+  PENDING: "Na fila de envio",
+  RETRY_WAIT: "Aguardando nova tentativa",
+  PROCESSING: "Enviando",
+};
 const messageStatusLabels = {
-  PENDING: "Em processamento",
+  ...queuedMessageStatuses,
   UNCERTAIN: "Envio sem confirmação",
   SEND_UNCONFIRMED: "Envio sem confirmação",
   SUBMITTED: "Aceita para envio",
@@ -95,6 +100,7 @@ const messageStatusLabels = {
   READ: "Lida",
   PLAYED: "Reproduzida",
   ERROR: "Falha no envio",
+  FAILED: "Falha no envio",
 };
 const sendErrors = {
   WHATSAPP_NOT_CONNECTED: "A conta de envio está offline. Confira as contas disponíveis neste chat.",
@@ -113,6 +119,11 @@ const sendErrors = {
   SENT_BUT_PERSISTENCE_UNCONFIRMED: "O WhatsApp confirmou o envio. Aguarde a atualização do histórico.",
   SEND_FAILED: "O WhatsApp informou uma falha no envio.",
 };
+const rejectedSendCodes = new Set([
+  "ACCOUNT_NOT_FOUND", "CONVERSATION_NOT_FOUND", "CONVERSATION_PHONE_UNAVAILABLE", "INVALID_CONVERSATION_QUERY",
+  "INVALID_MESSAGE", "INVALID_MESSENGER_MESSAGE", "INVALID_PHONE_NUMBER", "INVALID_REQUEST_ID",
+  "MEK_DRY_RUN_BLOCKED", "MESSENGER_REPLY_UNAVAILABLE",
+]);
 const state = {
   token: "",
   session: 0,
@@ -371,8 +382,8 @@ function replyTarget(thread) {
   const inboxKey = thread.inboxKey || contact.key;
   if (!contact.isNew && /^phone:[1-9]\d{9,14}$/.test(inboxKey)) return { inboxConversationKey: inboxKey };
   if (contact.isNew && /^[1-9]\d{9,14}$/.test(phone || "")) return { phone: "+" + phone };
-  if (contact.customerId && /^jid:[^\s@]+@(?:hosted\.)?lid$/.test(key)) {
-    return { conversationKey: key };
+  if (thread.replyRoute?.account_id === thread.ownerAccountId && inboxKey.startsWith("account:" + thread.ownerAccountId + ":jid:")) {
+    return { inboxConversationKey: inboxKey };
   }
   return null;
 }
@@ -382,14 +393,17 @@ function eligibleReplyAccounts(thread, target = replyTarget(thread)) {
   const owner = accountFor(thread.ownerAccountId);
   if (target.messenger) return owner && thread.messengerReplyAvailable ? [owner] : [];
 
-  return state.accounts.filter(account => account.provider === "BAILEYS" && account.connected === true &&
-    (account.id === owner?.id || target.inboxConversationKey));
+  const sharedPhone = target.inboxConversationKey?.startsWith("phone:");
+  const connected = state.accounts.filter(account => account.provider === "BAILEYS" && account.connected === true &&
+    (account.id === owner?.id || sharedPhone));
+  if (connected.length) return connected;
+  return owner?.provider === "BAILEYS" && owner.status !== "DRY_RUN" ? [owner] : [];
 }
 
 function selectReplyAccount(thread, accounts, draft) {
   if (draft.sending) return;
-  if (draft.attempts.size) {
-    if (!accounts.some(account => account.id === thread.replyAccountId)) thread.replyAccountId = null;
+  if (draft.attempt) {
+    thread.replyAccountId = draft.attempt.account.id;
     return;
   }
   const candidates = [thread.preferredReplyAccountId, thread.ownerAccountId, thread.replyAccountId];
@@ -480,7 +494,7 @@ async function loadConversations({ more = false, quiet = false } = {}) {
 
 function draftFor(key) {
   if (!state.drafts.has(key)) {
-    state.drafts.set(key, { text: "", attempts: new Map(), sending: false, notice: "", tone: "" });
+    state.drafts.set(key, { text: "", attempt: null, sending: false, notice: "", tone: "" });
   }
   return state.drafts.get(key);
 }
@@ -492,29 +506,33 @@ function updateComposer() {
   ui.readonly.hidden = Boolean(target);
   if (!target) return;
   const draft = draftFor(thread.contact.key);
-  const accounts = eligibleReplyAccounts(thread, target);
+  const accounts = draft.attempt
+    ? [accountFor(draft.attempt.account.id) || draft.attempt.account] : eligibleReplyAccounts(thread, target);
   selectReplyAccount(thread, accounts, draft);
   const unavailable = !accounts.some(account => account.id === thread.replyAccountId);
-  renderReplyOptions(thread, accounts, draft.sending);
-  renderTakeover(thread, target, accounts, draft.sending);
+  const senderLocked = draft.sending || Boolean(draft.attempt);
+  renderReplyOptions(thread, accounts, senderLocked);
+  renderTakeover(thread, target, accounts, senderLocked);
   if (ui.draft.value !== draft.text) ui.draft.value = draft.text;
   ui.draft.maxLength = target.messenger ? 2000 : 4000;
   ui.draft.disabled = draft.sending || (target.messenger && unavailable);
   ui.send.disabled = draft.sending || unavailable || !draft.text.trim();
   ui.send.textContent = draft.sending ? "Enviando…" : "Enviar";
+  const queuedNote = !target.messenger && !unavailable && !accountFor(thread.replyAccountId)?.connected
+    ? "Conta de envio offline. A mensagem entrará na fila." : "";
   const unavailableNote = target.messenger
     ? thread.loaded ? "A resposta fica disponível por 24 horas após a última mensagem, com a Página conectada." : ""
     : accounts.length ? "Escolha a conta para continuar o envio."
-      : target.conversationKey ? "Este contato depende da conta de origem até o CRM confirmar o telefone."
-        : "Nenhuma conta elegível está conectada para este envio.";
-  note(ui.sendStatus, draft.notice || (unavailable ? unavailableNote : ""), draft.tone);
+      : "Nenhuma conta elegível está disponível para este envio.";
+  note(ui.sendStatus, draft.notice || (unavailable ? unavailableNote : queuedNote), draft.tone);
 }
 
 function renderTakeover(thread, target, accounts, sending) {
   const owner = accountFor(thread.ownerAccountId);
   const offline = owner && !owner.connected && !thread.contact.isNew && !target.messenger;
   ui.takeover.hidden = !offline;
-  const account = offline && (accounts.find(item => item.id === thread.replyAccountId) || accounts[0]);
+  const alternates = offline ? accounts.filter(account => account.id !== owner.id) : [];
+  const account = alternates.find(item => item.id === thread.replyAccountId) || alternates[0];
   ui.assume.hidden = !account;
   ui.assume.disabled = sending;
   ui.assume.dataset.accountId = account?.id || "";
@@ -1043,6 +1061,7 @@ function updateThread(thread, data, first) {
   if (data.ownerAccountId) {
     thread.phone = data.phone;
     thread.inboxKey = data.key || thread.contact.key;
+    thread.replyRoute = data.reply_route;
   }
   thread.messengerReplyAvailable = data.messengerReplyAvailable === true;
   thread.contact = {
@@ -1116,42 +1135,50 @@ async function sendDraft() {
   const target = replyTarget(thread);
   if (!state.token || !target) return;
   const { messenger, ...destination } = target;
-  const accountId = thread.replyAccountId;
-  if (!eligibleReplyAccounts(thread, target).some(account => account.id === accountId)) return;
   const originalSession = state.session;
   const draft = draftFor(thread.contact.key);
   const message = draft.text.trim();
   if (!message || draft.sending) return;
-  if (!draft.attempts.has(accountId)) draft.attempts.set(accountId, requestId());
-  const attempt = draft.attempts.get(accountId);
+  if (!draft.attempt) {
+    const account = eligibleReplyAccounts(thread, target).find(item => item.id === thread.replyAccountId);
+    if (!account) return;
+    draft.attempt = {
+      account, path: messenger ? "/api/admin/messages/messenger" : "/api/admin/messages/text",
+      body: { ...destination, message, requestId: requestId() },
+    };
+  }
+  const { account, path, body } = draft.attempt;
   draft.sending = true;
   draft.notice = "";
   draft.tone = "";
   updateComposer();
   try {
-    const result = await request(messenger ? "/api/admin/messages/messenger" : "/api/admin/messages/text", {
-      accountId,
-      body: { ...destination, message, requestId: attempt },
+    const result = await request(path, {
+      accountId: account.id,
+      body,
       signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(20_000) : undefined,
     });
     if (originalSession !== state.session) return;
     const status = result.status || result.message?.status;
-    if (result.ok === false || status === "ERROR") {
+    const queued = !messenger && Object.hasOwn(queuedMessageStatuses, status);
+    if (result.ok === false || status === "ERROR" || status === "FAILED") {
       const code = result.error || result.message?.error_code;
+      if (rejectedSendCodes.has(code)) draft.attempt = null;
       draft.notice = sendErrors[code] || "O histórico registra uma falha neste envio.";
       draft.tone = "error";
-    } else if (["PENDING", "UNCERTAIN", "SEND_UNCONFIRMED"].includes(status)) {
+    } else if ((messenger && status === "PENDING") || ["UNCERTAIN", "SEND_UNCONFIRMED"].includes(status)) {
       draft.notice = status === "PENDING" ? "Envio em processamento. Confira o histórico desta conversa."
         : "Envio sem confirmação. Confira o histórico desta conversa.";
     } else {
       draft.text = "";
-      draft.attempts.clear();
-      draft.notice = "Mensagem enviada.";
+      draft.attempt = null;
+      draft.notice = queued ? "Mensagem aceita na fila. Acompanhe o envio no histórico." : "Mensagem enviada.";
       draft.tone = "success";
     }
   } catch (error) {
     if (originalSession !== state.session) return;
-    draft.notice = sendErrors[error.code] || "Não foi possível confirmar o envio. Confira o histórico ou tente novamente com o mesmo texto.";
+    if (rejectedSendCodes.has(error.code)) draft.attempt = null;
+    draft.notice = sendErrors[error.code] || "Não foi possível confirmar o envio. Confira o histórico ou tente novamente pela mesma conta.";
     draft.tone = "error";
   } finally {
     if (originalSession === state.session) {
@@ -1285,7 +1312,7 @@ ui.back.addEventListener("click", () => {
 ui.draft.addEventListener("input", () => {
   if (!replyTarget(state.active)) return;
   const draft = draftFor(state.active.contact.key);
-  if (draft.text.trim() !== ui.draft.value.trim()) draft.attempts.clear();
+  if (draft.text.trim() !== ui.draft.value.trim()) draft.attempt = null;
   draft.text = ui.draft.value;
   draft.notice = "";
   draft.tone = "";
@@ -1293,8 +1320,9 @@ ui.draft.addEventListener("input", () => {
 });
 function chooseReplyAccount(selected) {
   const thread = state.active;
-  if (!thread || draftFor(thread.contact.key).sending ||
-      !eligibleReplyAccounts(thread).some(account => account.id === selected)) return false;
+  if (!thread || !eligibleReplyAccounts(thread).some(account => account.id === selected)) return false;
+  const draft = draftFor(thread.contact.key);
+  if (draft.sending || draft.attempt) return false;
   thread.preferredReplyAccountId = selected;
   thread.replyAccountId = selected;
   updateComposer();

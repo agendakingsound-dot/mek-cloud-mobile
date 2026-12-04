@@ -1,6 +1,7 @@
 import pg from "pg";
 import { ensureAccountsSchema, ensureCustomerLabelsSchema } from "./accounts-store.js";
 import { ensureMessagingAccountsSchema } from "./message-store.js";
+import { ensureOutboundQueueSchema } from "./outbound-queue.js";
 import { ensureAutomationSchema } from "./automation-store.js";
 
 const { Pool } = pg;
@@ -102,6 +103,7 @@ export async function ensureSchema(pool, accountOptions = {}) {
 
   await ensureAccountsSchema(pool, accountOptions);
   await ensureMessagingAccountsSchema(pool);
+  await ensureOutboundQueueSchema(pool);
   await ensureCustomerLabelsSchema(pool);
   await ensureAutomationSchema(pool);
 }

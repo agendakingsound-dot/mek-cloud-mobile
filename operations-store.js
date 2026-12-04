@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
 import { PHONE_PATTERN } from "./identity-resolver.js";
-import { conversationRows } from "./message-store.js";
+import { conversationRows, ensureCrmIdentityKey } from "./message-store.js";
 
 export const STAGES = ["NEW", "QUOTE", "BOOKED", "COMPLETED", "LOST"];
 export const RULES = ["WELCOME", "FOLLOW_UP", "REMARKETING", "AFTER_SALES"];
@@ -507,7 +507,7 @@ export class OperationsStore {
       if (!job) return;
       identity = await this.crm.resolve({ remoteJid: `${job.phone}@s.whatsapp.net`, phone: job.phone }, client);
     }
-    await client.query(`INSERT INTO mek_whatsapp_messages AS previous
+    const { rows: [written] } = await client.query(`INSERT INTO mek_whatsapp_messages AS previous
       (account_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status,raw_payload,sent_at,delivered_at,read_at,
        customer_id,chat_id,lid,crm_conversation_id)
       SELECT account_id,'OUTBOUND',phone || '@s.whatsapp.net',phone,'TEMPLATE','Modelo: ' || template_name,provider_id,
@@ -521,7 +521,9 @@ export class OperationsStore {
         delivered_at=COALESCE(previous.delivered_at,EXCLUDED.delivered_at),
         read_at=COALESCE(previous.read_at,EXCLUDED.read_at),
         customer_id=COALESCE(previous.customer_id,EXCLUDED.customer_id),chat_id=COALESCE(previous.chat_id,EXCLUDED.chat_id)
-      WHERE previous.raw_payload->>'jobId' = EXCLUDED.raw_payload->>'jobId'`,
+      WHERE previous.raw_payload->>'jobId' = EXCLUDED.raw_payload->>'jobId'
+      RETURNING crm_conversation_id`,
     [jobId,this.accountId,identity.customerId,identity.chatId,identity.lid]);
+    if (written?.crm_conversation_id) await ensureCrmIdentityKey(client, written.crm_conversation_id);
   }
 }

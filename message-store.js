@@ -53,19 +53,34 @@ export const sharedConversationRows = (accountParam, messagePredicate = "") => `
     SELECT proof.*, COALESCE(crm_conversation_id,'phone:' || verified_phone,scoped_key) AS inbox_key
     FROM inbox_proof proof
   ), inbox_rows AS (
-    SELECT keys.*, substring(inbox_key FROM '${sharedPhonePattern}') AS inbox_phone,
-      COALESCE(sent_at,received_at,created_at) AS message_at FROM inbox_keys keys
+    SELECT keys.*, customer.id AS crm_customer_id, substring(inbox_key FROM '${sharedPhonePattern}') AS inbox_phone,
+      COALESCE(keys.sent_at,keys.received_at,keys.created_at) AS message_at FROM inbox_keys keys
+    LEFT JOIN mek_crm_identity_directory customer ON customer.identity_key=keys.inbox_key
   )`;
 
+export function ensureCrmIdentityKey(client, identityKey) {
+  return client.query(`INSERT INTO mek_crm_identity_directory(identity_key) VALUES ($1)
+    ON CONFLICT (identity_key) DO NOTHING`, [identityKey]);
+}
+
 function setSharedConversation(client, accountParam, predicate, values, returnRows = false) {
-  const assign = `COALESCE('phone:' || next.verified_phone,m.crm_conversation_id,next.scoped_key)`;
   return client.query(`
-    ${sharedConversationRows(accountParam, predicate)}
-    UPDATE mek_whatsapp_messages m SET crm_conversation_id=${assign}
-    FROM inbox_rows next
+    ${sharedConversationRows(accountParam, predicate)}, assignments AS (
+      SELECT account_id,id,inbox_key,crm_customer_id,
+        CASE WHEN crm_conversation_id LIKE 'phone:%' THEN inbox_key
+             ELSE COALESCE('phone:' || verified_phone,inbox_key) END AS assigned_key
+      FROM inbox_rows
+    ), directory AS (
+      INSERT INTO mek_crm_identity_directory(identity_key)
+      SELECT DISTINCT assigned_key FROM assignments
+      WHERE crm_customer_id IS NULL OR assigned_key<>inbox_key
+      ORDER BY assigned_key ON CONFLICT (identity_key) DO NOTHING
+    )
+    UPDATE mek_whatsapp_messages m SET crm_conversation_id=next.assigned_key
+    FROM assignments next
     WHERE (m.account_id,m.id)=(next.account_id,next.id)
       AND (m.crm_conversation_id IS NULL OR m.crm_conversation_id NOT LIKE 'phone:%')
-      AND m.crm_conversation_id IS DISTINCT FROM ${assign}
+      AND m.crm_conversation_id IS DISTINCT FROM next.assigned_key
     ${returnRows ? "RETURNING m.*" : ""}`, values);
 }
 
@@ -112,6 +127,11 @@ export async function ensureMessagingAccountsSchema(pool) {
         UNIQUE (account_id,channel,remote_key),
         FOREIGN KEY (account_id,customer_id) REFERENCES mek_customers(account_id,id),
         FOREIGN KEY (account_id,merged_into) REFERENCES mek_chats(account_id,id)
+      );
+      CREATE TABLE IF NOT EXISTS mek_crm_identity_directory (
+        identity_key text PRIMARY KEY,
+        id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+        created_at timestamptz NOT NULL DEFAULT now()
       );
       ALTER TABLE mek_whatsapp_messages
         ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'primary' REFERENCES mek_accounts(id),
@@ -181,14 +201,15 @@ export async function ensureMessagingAccountsSchema(pool) {
     cursor = rows.at(-1).id;
   }
   // Rows from previous app versions keep their account and local identity.
-  // Backfill only missing shared IDs, with bounded writes even on a large history.
+  // Backfill missing shared keys and directory entries without rewriting established keys.
   const {rows: [{ maximum }]} = await pool.query("SELECT COALESCE(max(id),0) AS maximum FROM mek_whatsapp_messages");
   cursor = "0";
   for (;;) {
     const {rows} = await pool.query(`
-      SELECT account_id,id FROM mek_whatsapp_messages
-      WHERE crm_conversation_id IS NULL AND id>$1 AND id<=$2 AND remote_jid !~ '@(broadcast|newsletter)$'
-      ORDER BY id LIMIT 250`, [cursor, maximum]);
+      SELECT m.account_id,m.id FROM mek_whatsapp_messages m
+      LEFT JOIN mek_crm_identity_directory customer ON customer.identity_key=m.crm_conversation_id
+      WHERE customer.id IS NULL AND m.id>$1 AND m.id<=$2 AND m.remote_jid !~ '@(broadcast|newsletter)$'
+      ORDER BY m.id LIMIT 250`, [cursor, maximum]);
     if (!rows.length) break;
     const accounts = [...new Set(rows.map(row => row.account_id))];
     await setSharedConversation(pool, "ANY($1::text[])", "m.id=ANY($2::bigint[])", [accounts, rows.map(row => row.id)]);
@@ -266,6 +287,7 @@ export class MessageStore {
            error_message = NULL,
            updated_at = NOW()
        WHERE existing.direction = 'OUTBOUND'
+         AND existing.dispatch_original_account_id IS NULL
          AND existing.status = 'ERROR'
          AND existing.error_code = 'WHATSAPP_NOT_CONNECTED'
          AND existing.sent_at IS NULL
@@ -312,7 +334,7 @@ export class MessageStore {
   async markSent(requestId, whatsappMessageId, rawPayload = null, providerMessageId = null) {
     const result = await this.pool.query(
       `UPDATE mek_whatsapp_messages
-       SET status = CASE WHEN status IN ('PENDING','SEND_UNCONFIRMED') THEN 'SENT' ELSE status END,
+       SET status = CASE WHEN status IN ('PENDING','PROCESSING','SEND_UNCONFIRMED') THEN 'SENT' ELSE status END,
            whatsapp_message_id = COALESCE($4, whatsapp_message_id),
            raw_payload = COALESCE($3::jsonb, raw_payload),
            error_code = CASE WHEN status='SEND_UNCONFIRMED' THEN NULL ELSE error_code END,
@@ -488,6 +510,7 @@ export class MessageStore {
       `UPDATE mek_whatsapp_messages
        SET status='SEND_UNCONFIRMED',error_code='SEND_UNCONFIRMED',updated_at=now()
        WHERE account_id=$1 AND status='PENDING' AND direction='OUTBOUND'
+         AND dispatch_original_account_id IS NULL
          AND updated_at <= now() - interval '10 minutes'
          AND ($2::text IS NULL OR request_id=$2)`,
       [this.accountId, requestId],

@@ -200,6 +200,34 @@ button, input, textarea, select { font: inherit; }
 .admin-account-controls, .account-accent { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
 .admin-account-controls .field, .account-accent .field { flex: 0 1 260px; min-inline-size: 0; }
 .admin-account-data { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.admin-account-statuses {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.admin-account-statuses li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--panel-line);
+  border-radius: 9px;
+  font-size: .87rem;
+  overflow-wrap: anywhere;
+}
+.admin-account-statuses .admin-badge { flex-shrink: 0; }
+.admin-outbox { border-block-start: 1px solid var(--panel-line); padding-block-start: 12px; }
+.admin-outbox summary { width: fit-content; cursor: pointer; font-size: .9rem; font-weight: 700; }
+.admin-outbox > .admin-notice, .admin-outbox-list { margin-block-start: 10px; }
+.admin-outbox-list { margin-block-end: 0; padding-inline-start: 0; list-style: none; }
+.admin-outbox-list li { padding: 8px 0; font-size: .86rem; overflow-wrap: anywhere; }
+.admin-outbox-list li + li { border-block-start: 1px solid var(--panel-line); }
+.admin-outbox-list p { margin: 4px 0 0; color: var(--panel-muted); font-size: .82rem; }
+.admin-outbox-list .button { margin-block-start: 7px; }
 .account-accent { margin-block-end: 14px; }
 .account-accent .form-help { padding-block-end: 7px; overflow-wrap: anywhere; }
 #accountForm, #aiForm { display: grid; gap: 12px; }
@@ -228,7 +256,7 @@ button, input, textarea, select { font: inherit; }
   .admin-metric h2 { margin: 0; }
   .admin-metric p { grid-row: 2; margin: 0; }
   .admin-metric .admin-badge { grid-column: 2; grid-row: 1 / span 2; }
-  .admin-card-header, .admin-access-form, .admin-access-active, .admin-session { padding-inline: 17px; }
+  .admin-card-header, .admin-access-form, .admin-access-active, .admin-session, .admin-account-body { padding-inline: 17px; }
   .admin-locked, .admin-access > .admin-notice { margin-inline: 17px; }
 }
 @media (prefers-reduced-motion: reduce) {

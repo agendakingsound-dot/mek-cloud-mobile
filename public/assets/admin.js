@@ -1,4 +1,4 @@
-import { accountHeaders, renderAccountSelect, selectAccount, selectedAccountId } from "./account-selection.js";
+import { accountCaption, accountHeaders, renderAccountSelect, selectAccount, selectedAccountId } from "./account-selection.js";
 
 const tokenKey = "mekAdminToken";
 const get = (id) => document.getElementById(id);
@@ -22,6 +22,10 @@ const state = {
 let accessRevision = 0;
 let sessionRequest = 0;
 let refreshTask = null;
+let accountsPolledAt = 0;
+let outboxPolledAt = 0;
+let outboxRequest = 0;
+let outboxRetry = null;
 
 const dateTime = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" });
 const numberFormat = new Intl.NumberFormat("pt-BR");
@@ -266,10 +270,17 @@ function endAccess(message, tone = "neutral") {
   state.pairNewNumber = false;
   state.accounts = [];
   state.aiSettings = null;
+  accountsPolledAt = 0;
+  outboxPolledAt = 0;
+  outboxRetry = null;
   for (const id of ["accountDialog", "aiDialog", "logoutDialog"]) {
     if (get(id).open) get(id).close();
   }
   get("accountSelect").replaceChildren();
+  renderAccountStatuses();
+  get("outboxFailures").open = false;
+  renderOutboxFailures([]);
+  notice("outboxNotice", "");
   get("accountDetails").hidden = true;
   get("accountReplacementHint").hidden = true;
   write(get("accountPendingPhone"), "");
@@ -386,7 +397,12 @@ async function refreshSession() {
   }
 }
 
-function refresh() {
+function refresh({ force = false } = {}) {
+  if (state.authorized) {
+    const now = Date.now();
+    if (force || now - accountsPolledAt >= 15000) void refreshAccounts();
+    if (!outboxRetry && get("outboxFailures").open && (force || now - outboxPolledAt >= 30000)) void refreshOutboxFailures();
+  }
   if (refreshTask) return refreshTask;
   const button = get("refreshButton");
   button.disabled = true;
@@ -401,6 +417,109 @@ function activeAccount() {
   return state.accounts.find(account => account.id === selectedAccountId());
 }
 
+function renderAccountStatuses() {
+  const list = get("accountStatuses");
+  const selected = selectedAccountId();
+  const entries = state.accounts.map(account => {
+    const current = account.id === selected && state.session ? state.session : account;
+    let status = ["Offline", "neutral"];
+    if (current.connected) status = ["Conectada", "good"];
+    else if (["INITIALIZING", "CONNECTING", "RECONNECTING"].includes(current.status)) status = ["Reconectando", "warn"];
+    else if (["ERROR", "ACCOUNT_MISMATCH", "PAIRING_FAILED"].includes(current.status)) status = ["Erro", "error"];
+    const item = document.createElement("li");
+    const caption = document.createElement("span");
+    caption.textContent = accountCaption(account);
+    const badge = document.createElement("span");
+    badge.className = "admin-badge";
+    [badge.textContent, badge.dataset.tone] = status;
+    item.append(caption, badge);
+    return item;
+  });
+  list.replaceChildren(...entries);
+  list.hidden = entries.length === 0;
+}
+
+function renderOutboxFailures(messages) {
+  const list = get("outboxMessages");
+  const caption = id => accountCaption(state.accounts.find(account => account.id === id)) || "Conta " + id;
+  const entries = messages.slice(0, 5).map(message => {
+    const row = document.createElement("li");
+    const label = document.createElement("strong");
+    const uncertain = ["UNCERTAIN", "SEND_UNCONFIRMED"].includes(message.status);
+    const status = uncertain ? "Envio sem confirmação" : "Falha no envio";
+    label.textContent = message.error_code ? status + " · " + message.error_code : status;
+    const details = document.createElement("p");
+    const originId = message.dispatch_original_account_id || message.account_id;
+    const route = originId && message.account_id && originId !== message.account_id
+      ? caption(originId) + " → " + caption(message.account_id) : originId ? caption(originId) : "";
+    const attempts = Number(message.dispatch_attempts);
+    details.textContent = [route, Number.isInteger(attempts) ? numberFormat.format(attempts) +
+      (attempts === 1 ? " tentativa" : " tentativas") : "", formattedDate(message.updated_at),
+      message.id ? "Mensagem #" + message.id : ""].filter(Boolean).join(" · ");
+    row.append(label, details);
+    if (message.status === "FAILED" && message.error_code === "RETRY_EXHAUSTED" && message.id) {
+      const button = document.createElement("button");
+      button.className = "button button-secondary";
+      button.type = "button";
+      button.dataset.outboxRetry = "";
+      button.textContent = "Retentar";
+      button.setAttribute("aria-label", "Retentar mensagem " + message.id);
+      button.disabled = Boolean(outboxRetry);
+      button.addEventListener("click", () => { void retryOutboxFailure(message.id); });
+      row.append(button);
+    }
+    return row;
+  });
+  list.replaceChildren(...entries);
+  list.hidden = entries.length === 0;
+}
+
+async function refreshOutboxFailures(successMessage = "") {
+  if (!state.authorized) return;
+  outboxPolledAt = Date.now();
+  const revision = accessRevision;
+  const sequence = ++outboxRequest;
+  const current = () => revision === accessRevision && sequence === outboxRequest && state.authorized;
+  if (get("outboxMessages").hidden) notice("outboxNotice", "Consultando falhas de envio…");
+  try {
+    const { messages } = await request("/api/admin/outbox/failures", { token: state.token });
+    if (!current()) return;
+    renderOutboxFailures(messages);
+    notice("outboxNotice", successMessage || (messages.length ? "" : "Nenhuma falha recente."));
+  } catch {
+    if (current()) notice("outboxNotice", "Não foi possível consultar as falhas de envio. Use Atualizar status para tentar novamente.", "error");
+  }
+}
+
+async function retryOutboxFailure(id) {
+  if (!state.authorized || outboxRetry) return;
+  const retry = {};
+  const token = state.token;
+  outboxRetry = retry;
+  outboxRequest += 1;
+  const buttons = get("outboxMessages").querySelectorAll("[data-outbox-retry]");
+  for (const button of buttons) button.disabled = true;
+  notice("outboxNotice", "Solicitando nova tentativa…");
+  try {
+    await request("/api/admin/outbox/" + encodeURIComponent(id) + "/retry", { token, method: "POST", body: {} });
+    if (outboxRetry !== retry) return;
+    get("outboxFailures").querySelector("summary").focus();
+    await refreshOutboxFailures("Mensagem recolocada na fila de envio.");
+  } catch (error) {
+    if (outboxRetry !== retry) return;
+    if (error.code === "RETRY_NOT_AVAILABLE") {
+      await refreshOutboxFailures("A mensagem já não está disponível para nova tentativa.");
+    } else {
+      notice("outboxNotice", "Não foi possível solicitar nova tentativa. Atualize o status antes de retentar.", "error");
+    }
+  } finally {
+    if (outboxRetry === retry) {
+      outboxRetry = null;
+      for (const button of get("outboxMessages").querySelectorAll("[data-outbox-retry]")) button.disabled = false;
+    }
+  }
+}
+
 function renderAccountDetails() {
   const account = activeAccount();
   const updating = state.accountAction || Boolean(state.action);
@@ -410,6 +529,7 @@ function renderAccountDetails() {
   get("accountAi").disabled = updating || !account;
   get("accountDetails").hidden = !account;
   get("accountReplacementHint").hidden = !account?.pendingPhone || !account.phone;
+  renderAccountStatuses();
   if (!account) return;
   const sessionStatus = state.session?.status || account.status;
   write(get("accountPhone"), account.phone ? formattedPhone(account.phone) : "Aguardando vínculo");
@@ -424,6 +544,7 @@ function renderAccountDetails() {
 }
 
 async function refreshAccounts() {
+  accountsPolledAt = Date.now();
   const revision = accessRevision;
   try {
     const { accounts } = await request("/api/admin/accounts", { token: state.token });
@@ -531,9 +652,9 @@ get("signOut").addEventListener("click", () => {
   endAccess("Você saiu do painel.");
   get("adminToken").focus();
 });
-get("refreshButton").addEventListener("click", () => {
-  if (state.authorized) void refreshAccounts();
-  void refresh();
+get("refreshButton").addEventListener("click", () => { void refresh({ force: true }); });
+get("outboxFailures").addEventListener("toggle", (event) => {
+  if (event.currentTarget.open && !outboxRetry) void refreshOutboxFailures();
 });
 
 get("accountSelect").addEventListener("change", () => {

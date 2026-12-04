@@ -4,7 +4,7 @@ import test from "node:test";
 import pg from "pg";
 import { ensureSchema } from "../db.js";
 import { getInboxConversation, isInboxConversationKey, isInboxCursor, listInboxConversations } from "../inbox-store.js";
-import { MessageStore } from "../message-store.js";
+import { ensureMessagingAccountsSchema, MessageStore } from "../message-store.js";
 
 test("chaves de caixa e cursores opacos são validados", () => {
   assert.equal(isInboxConversationKey("phone:12025550110"), true);
@@ -58,6 +58,8 @@ test("caixa unificada preserva histórico por origem e pagina pelo horário do p
 
   const page = await listInboxConversations(pool, { accountIds, limit: 1 });
   assert.equal(page.conversations[0].key, "phone:" + samePhone);
+  const globalCustomer = page.conversations[0].crm_customer_id;
+  assert.match(globalCustomer, /^[0-9a-f-]{36}$/);
   assert.equal(page.conversations[0].lastId, recent.id);
   assert.equal(page.conversations[0].ownerAccountId, "primary");
   assert.deepEqual(page.conversations[0].sourceAccountIds, ["primary","wa-02"]);
@@ -81,6 +83,9 @@ test("caixa unificada preserva histórico por origem e pagina pelo horário do p
   const oldest = await getInboxConversation(pool, { accountIds, key, before: tied.nextBefore, limit: 1 });
   assert.equal(newest.conversationKey, key);
   assert.equal(newest.customerId, owner.customer_id);
+  assert.equal(newest.crm_customer_id, globalCustomer);
+  assert.equal(tied.messages[0].crm_customer_id, globalCustomer);
+  assert.deepEqual(newest.reply_route, { phone: samePhone, account_id: null, remote_jid: null, session_id: null });
   assert.equal(newest.chatId, owner.chat_id);
   assert.equal(newest.ownerAccountId, "primary");
   assert.deepEqual([newest.messages[0].id,tied.messages[0].id,oldest.messages[0].id], [recent.id,secondSource.id,owner.id]);
@@ -107,8 +112,11 @@ test("caixa unificada preserva histórico por origem e pagina pelo horário do p
     VALUES ('wa-02','INBOUND',$1,$2,'PN sem prova','legacy-imprecise-lid')`, [legacyLid, samePhone]);
   const legacy = await getInboxConversation(pool, { accountIds, key: "account:wa-02:jid:" + legacyLid });
   assert.equal(legacy.phone, null);
+  assert.equal(legacy.reply_route, null);
   assert.deepEqual(legacy.messages.map(row => row.content), ["PN sem prova"]);
-  for (const [store, name] of [[primary, "WA-01"], [secondary, "WA-02"]]) {
+  const primarySession = new MessageStore(pool, { sessionId: "wa-01-fixture" });
+  const secondarySession = new MessageStore(pool, { accountId: "wa-02", sessionId: "wa-02-fixture" });
+  for (const [store, name] of [[primarySession, "WA-01"], [secondarySession, "WA-02"]]) {
     for (const remoteJid of [lid,messenger]) {
       await record(store, { remoteJid, id: "other-channel-" + remoteJid, text: name, time: "123450" });
     }
@@ -119,9 +127,19 @@ test("caixa unificada preserva histórico por origem e pagina pelo horário do p
     assert.deepEqual((await getInboxConversation(pool, { accountIds, key: unrelatedKey })).messages.map(row => row.content), ["WA-02"]);
     assert.equal(await getInboxConversation(pool, { accountIds: ["primary"], key: unrelatedKey }), null);
   }
+  const unverifiedA = await getInboxConversation(pool, { accountIds, key: "account:primary:jid:" + lid });
+  const unverifiedB = await getInboxConversation(pool, { accountIds, key: "account:wa-02:jid:" + lid });
+  assert.notEqual(unverifiedA.crm_customer_id, globalCustomer);
+  assert.notEqual(unverifiedA.crm_customer_id, unverifiedB.crm_customer_id);
+  assert.deepEqual(unverifiedB.reply_route, {
+    phone: null, account_id: "wa-02", remote_jid: lid, session_id: "wa-02-fixture",
+  });
+  assert.equal((await getInboxConversation(pool, { accountIds, key: "account:wa-02:jid:" + messenger })).reply_route, null);
   await primary.recordIdentityMapping(lid, jid(samePhone));
   const mappedAlias = await getInboxConversation(pool, { accountIds, key: "account:primary:jid:" + lid });
   assert.equal(mappedAlias.key, key);
+  assert.equal(mappedAlias.crm_customer_id, globalCustomer);
+  assert.equal((await getInboxConversation(pool, { accountIds, key: unverifiedB.key })).crm_customer_id, unverifiedB.crm_customer_id);
   assert.equal(mappedAlias.messages.length, 4);
   assert.ok(mappedAlias.messages.some(row => row.content === "WA-01"));
   assert.ok(mappedAlias.messages.every(row => row.content !== "WA-02"));
@@ -140,4 +158,25 @@ test("caixa unificada preserva histórico por origem e pagina pelo horário do p
   const stored = await pool.query(`SELECT DISTINCT crm_conversation_id FROM mek_whatsapp_messages
     WHERE id=ANY($1::bigint[])`, [history.messages.map(message => message.id)]);
   assert.deepEqual(stored.rows, [{ crm_conversation_id: key }]);
+
+  const preDirectoryPhone = "12025550777";
+  const preDirectoryKey = "phone:" + preDirectoryPhone;
+  await pool.query(`INSERT INTO mek_whatsapp_messages(account_id,direction,remote_jid,phone,content,whatsapp_message_id,crm_conversation_id)
+    VALUES ('wa-02','INBOUND',$1,$2,'histórico anterior','legacy-directory',$3)`, [jid(preDirectoryPhone), preDirectoryPhone, preDirectoryKey]);
+  await ensureMessagingAccountsSchema(pool);
+  const migrated = await getInboxConversation(pool, { accountIds, key: preDirectoryKey });
+  assert.match(migrated.crm_customer_id, /^[0-9a-f-]{36}$/);
+  assert.equal(migrated.messages[0].crm_customer_id, migrated.crm_customer_id);
+  assert.equal((await getInboxConversation(pool, { accountIds, key })).crm_customer_id, globalCustomer);
+  const directory = await pool.query("SELECT id FROM mek_crm_identity_directory WHERE identity_key=$1", [unverifiedA.key]);
+  assert.deepEqual(directory.rows, [{ id: unverifiedA.crm_customer_id }]);
+
+  const unsigned = "12025550788";
+  await Promise.all([
+    record(primary, { phone: unsigned, id: "simultaneous-a", text: "WA-01", time: "123401" }),
+    record(secondary, { phone: unsigned, id: "simultaneous-b", text: "WA-02", time: "123402" }),
+  ]);
+  const simultaneous = await getInboxConversation(pool, { accountIds, key: "phone:" + unsigned });
+  assert.ok(simultaneous.crm_customer_id);
+  assert.deepEqual(simultaneous.messages.map(message => message.crm_customer_id), Array(2).fill(simultaneous.crm_customer_id));
 });

@@ -1,0 +1,291 @@
+import { randomUUID } from "node:crypto";
+import { generateMessageIDV2 } from "@whiskeysockets/baileys";
+import { parseIdentity } from "./identity-resolver.js";
+import { generateRequestId, MessageStore } from "./message-store.js";
+
+export async function ensureOutboundQueueSchema(pool) {
+  await pool.query(
+    "ALTER TABLE mek_whatsapp_messages" +
+    " ADD COLUMN IF NOT EXISTS dispatch_original_account_id text REFERENCES mek_accounts(id)," +
+    " ADD COLUMN IF NOT EXISTS dispatch_request_id text," +
+    " ADD COLUMN IF NOT EXISTS dispatch_required_session_id text," +
+    " ADD COLUMN IF NOT EXISTS dispatch_allow_failover boolean NOT NULL DEFAULT false," +
+    " ADD COLUMN IF NOT EXISTS dispatch_attempts integer NOT NULL DEFAULT 0," +
+    " ADD COLUMN IF NOT EXISTS dispatch_retry_base integer NOT NULL DEFAULT 0," +
+    " ADD COLUMN IF NOT EXISTS dispatch_next_at timestamptz," +
+    " ADD COLUMN IF NOT EXISTS dispatch_claim_token uuid," +
+    " ADD COLUMN IF NOT EXISTS dispatch_claim_until timestamptz," +
+    " ADD COLUMN IF NOT EXISTS dispatch_audit jsonb NOT NULL DEFAULT '[]'::jsonb;" +
+    " CREATE UNIQUE INDEX IF NOT EXISTS mek_outbound_queue_request ON mek_whatsapp_messages" +
+    " (dispatch_original_account_id,dispatch_request_id) WHERE dispatch_original_account_id IS NOT NULL;" +
+    " CREATE INDEX IF NOT EXISTS mek_outbound_queue_due ON mek_whatsapp_messages (dispatch_next_at,id)" +
+    " WHERE dispatch_original_account_id IS NOT NULL AND status IN ('PENDING','RETRY_WAIT');" +
+    " CREATE INDEX IF NOT EXISTS mek_outbound_queue_leases ON mek_whatsapp_messages (dispatch_claim_until,id)" +
+    " WHERE dispatch_original_account_id IS NOT NULL AND status='PROCESSING';",
+  );
+}
+
+function configurationNumber(value, minimum, maximum) {
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new RangeError("INVALID_OUTBOUND_QUEUE_CONFIGURATION");
+  }
+  return value;
+}
+
+function targetForQueue(phone, remoteJid, conversationId, requiredSessionId) {
+  const target = parseIdentity(remoteJid);
+  if (target?.kind === "PN" && target.value === phone) {
+    const key = "phone:" + phone;
+    if (!conversationId || key === conversationId) {
+      return { remoteJid: phone + "@s.whatsapp.net", phone, conversationId: key, requiredSessionId: null };
+    }
+  }
+  if (target?.kind === "LID" && !phone && typeof requiredSessionId === "string" && requiredSessionId) {
+    return { remoteJid, phone: null, conversationId: null, requiredSessionId };
+  }
+  throw Object.assign(new Error("O destinatário não tem uma rota WhatsApp verificada."), {
+    code: "WHATSAPP_RECIPIENT_UNVERIFIED",
+  });
+}
+
+function canSend(account) {
+  return Boolean(account && account.initialized !== false && !account.retiring &&
+    (!account.provider || account.provider === "BAILEYS") &&
+    account.sessionId && account.messageStore && account.manager?.getPublicStatus().connected);
+}
+
+function sendWithDeadline(manager, input, timeout) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("WHATSAPP_SEND_TIMEOUT")), timeout);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve().then(() => manager.sendText(input)), deadline])
+    .finally(() => clearTimeout(timer));
+}
+
+export class OutboundQueue {
+  constructor(pool, { getAccounts, onSent, maxAttempts = 4, retryDelayMs = 1000,
+    claimMs = 45000, sendTimeoutMs } = {}) {
+    if (typeof getAccounts !== "function") throw new TypeError("OUTBOUND_ACCOUNTS_REQUIRED");
+    this.pool = pool;
+    this.getAccounts = getAccounts;
+    this.onSent = onSent;
+    this.maxAttempts = configurationNumber(maxAttempts, 1, 10);
+    this.retryDelayMs = configurationNumber(retryDelayMs, 0, 60000);
+    this.claimMs = configurationNumber(claimMs, 10, 900000);
+    this.sendTimeoutMs = configurationNumber(sendTimeoutMs ?? Math.min(15000, this.claimMs - 1), 1, this.claimMs - 1);
+  }
+
+  async enqueue({ accountId, requestId, phone, remoteJid, content, conversationId, allowFailover = false, requiredSessionId = null }) {
+    const target = targetForQueue(phone, remoteJid, conversationId, requiredSessionId);
+    const store = new MessageStore(this.pool, { accountId });
+    return store.identity.transaction(async client => {
+      await store.identity.lock(client);
+      const { rows: [existing] } = await client.query(
+        "SELECT * FROM mek_whatsapp_messages WHERE" +
+        " (dispatch_original_account_id=$1 AND dispatch_request_id=$2) OR" +
+        " (account_id=$1 AND request_id=$2 AND dispatch_original_account_id IS NULL)" +
+        " ORDER BY dispatch_original_account_id IS NULL LIMIT 1",
+        [accountId, requestId],
+      );
+      if (existing) {
+        const conflict = existing.direction !== "OUTBOUND" || existing.message_type !== "TEXT" ||
+          existing.content !== content || existing.remote_jid !== target.remoteJid ||
+          (existing.dispatch_original_account_id && existing.dispatch_required_session_id !== target.requiredSessionId);
+        return { message: existing, duplicate: true, conflict: Boolean(conflict) };
+      }
+
+      const { rows: [inserted] } = await client.query(
+        "INSERT INTO mek_whatsapp_messages" +
+        " (account_id,session_id,request_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status," +
+        "  crm_conversation_id,dispatch_original_account_id,dispatch_request_id,dispatch_required_session_id," +
+        "  dispatch_allow_failover,dispatch_next_at)" +
+        " SELECT a.id,COALESCE(a.pending_session_id,a.session_id),$2,'OUTBOUND',$3,$4,'TEXT',$5,$6,'PENDING'," +
+        "  $7,a.id,$8,$9,$10,now() FROM mek_accounts a WHERE a.id=$1 RETURNING *",
+        [accountId, generateRequestId(), target.remoteJid, target.phone, content, generateMessageIDV2(),
+          target.conversationId, requestId, target.requiredSessionId, allowFailover === true && Boolean(target.phone)],
+      );
+      if (!inserted) throw Object.assign(new Error("Conta indisponível."), { code: "ACCOUNT_NOT_FOUND" });
+
+      const message = await store.linkMessageIdentityWithClient(client, inserted.id, target.remoteJid, target);
+      return { message: message || inserted, duplicate: false, conflict: false };
+    });
+  }
+
+  async claim(id) {
+    const values = [id, randomUUID(), this.claimMs];
+    const { rows: [row] } = await this.pool.query(
+      "WITH selected AS (" +
+      " SELECT id FROM mek_whatsapp_messages WHERE dispatch_original_account_id IS NOT NULL" +
+      " AND status IN ('PENDING','RETRY_WAIT') AND dispatch_next_at<=now()" +
+      " AND ($1::bigint IS NULL OR id=$1) ORDER BY dispatch_next_at,id LIMIT 1 FOR UPDATE SKIP LOCKED" +
+      ") UPDATE mek_whatsapp_messages m SET status='PROCESSING',updated_at=now()," +
+      " error_code=NULL,error_message=NULL," +
+      " dispatch_attempts=dispatch_attempts+1,dispatch_claim_token=$2," +
+      " dispatch_claim_until=now()+($3::integer*interval '1 millisecond')," +
+      " dispatch_audit=dispatch_audit || jsonb_build_object('attempt',dispatch_attempts+1,'outcome','CLAIMED','at',now())" +
+      " FROM selected WHERE m.id=selected.id RETURNING m.*", values,
+    );
+    return row || null;
+  }
+
+  async get(id) {
+    const { rows: [row] } = await this.pool.query(
+      "SELECT * FROM mek_whatsapp_messages WHERE id=$1 AND dispatch_original_account_id IS NOT NULL", [id],
+    );
+    return row || null;
+  }
+
+  async expireClaims(id = null) {
+    await this.pool.query(
+      "WITH expired AS (" +
+      " SELECT id FROM mek_whatsapp_messages WHERE dispatch_original_account_id IS NOT NULL" +
+      " AND status='PROCESSING' AND dispatch_claim_until<=now() AND ($1::bigint IS NULL OR id=$1)" +
+      " ORDER BY dispatch_claim_until,id LIMIT 100 FOR UPDATE SKIP LOCKED" +
+      ") UPDATE mek_whatsapp_messages m SET status='SEND_UNCONFIRMED',error_code='SEND_UNCONFIRMED'," +
+      " dispatch_claim_token=NULL,dispatch_claim_until=NULL,dispatch_next_at=NULL,updated_at=now()," +
+      " dispatch_audit=dispatch_audit || jsonb_build_object('attempt',dispatch_attempts,'outcome','CLAIM_EXPIRED','at',now())" +
+      " FROM expired WHERE m.id=expired.id", [id],
+    );
+  }
+
+  async prepare(row, account) {
+    const store = account.messageStore;
+    return store.identity.transaction(async client => {
+      // Identity writers take this lock before touching a message row.
+      await store.identity.lock(client);
+      const { rows: [prepared] } = await client.query(
+        "UPDATE mek_whatsapp_messages m SET account_id=$3,session_id=$4," +
+        " customer_id=CASE WHEN m.account_id=$3 THEN m.customer_id END," +
+        " chat_id=CASE WHEN m.account_id=$3 THEN m.chat_id END," +
+        " lid=CASE WHEN m.account_id=$3 THEN m.lid END,updated_at=now()," +
+        " dispatch_audit=m.dispatch_audit || jsonb_build_object('attempt',m.dispatch_attempts," +
+        " 'outcome','SELECTED','accountId',$3::text,'at',now()," +
+        " 'failoverReason',CASE WHEN m.dispatch_original_account_id<>$3 THEN 'ORIGINAL_ACCOUNT_OFFLINE' END)" +
+        " FROM mek_accounts a WHERE m.id=$1 AND m.dispatch_claim_token=$2 AND m.status='PROCESSING'" +
+        " AND m.dispatch_claim_until>now() AND m.sent_at IS NULL AND a.id=$3" +
+        " AND COALESCE(a.pending_session_id,a.session_id)=$4" +
+        " AND (m.dispatch_required_session_id IS NULL OR (m.dispatch_required_session_id=$4 AND m.account_id=$3))" +
+        " RETURNING m.*",
+        [row.id, row.dispatch_claim_token, account.id, account.sessionId],
+      );
+      if (!prepared) return null;
+      if (prepared.account_id === row.account_id) return prepared;
+      return await store.linkMessageIdentityWithClient(client, prepared.id, prepared.remote_jid, { phone: prepared.phone }) || prepared;
+    });
+  }
+
+  async finish(row, status, errorCode, outcome, nextDelayMs = null) {
+    const { rows: [finished] } = await this.pool.query(
+      "UPDATE mek_whatsapp_messages SET" +
+      " status=CASE WHEN status='PROCESSING' THEN $3 ELSE status END," +
+      " error_code=CASE WHEN status='PROCESSING' THEN $4 ELSE error_code END," +
+      " error_message=CASE WHEN status='PROCESSING' THEN NULL ELSE error_message END," +
+      " dispatch_claim_token=NULL,dispatch_claim_until=NULL," +
+      " dispatch_next_at=CASE WHEN status='PROCESSING' AND $6::integer IS NOT NULL" +
+      " THEN now()+($6::integer*interval '1 millisecond') END,updated_at=now()," +
+      " dispatch_audit=dispatch_audit || jsonb_build_object('attempt',dispatch_attempts,'outcome',$5::text," +
+      " 'accountId',account_id,'at',now()) WHERE id=$1 AND dispatch_claim_token=$2 RETURNING *",
+      [row.id, row.dispatch_claim_token, status, errorCode, outcome, nextDelayMs],
+    );
+    return finished || this.get(row.id);
+  }
+
+  retry(row, reason) {
+    const usedAttempts = row.dispatch_attempts - row.dispatch_retry_base;
+    if (usedAttempts >= this.maxAttempts) {
+      return this.finish(row, "FAILED", "RETRY_EXHAUSTED", reason + "_EXHAUSTED");
+    }
+    const delay = Math.min(this.retryDelayMs * 2 ** (usedAttempts - 1), 60000);
+    return this.finish(row, "RETRY_WAIT", reason, reason, delay);
+  }
+
+  async dispatch(id = null) {
+    await this.expireClaims(id);
+    const row = await this.claim(id);
+    if (!row) return id === null ? null : this.get(id);
+
+    const accounts = await this.getAccounts();
+    const original = accounts.find(account => account.id === row.dispatch_original_account_id);
+    const requiredSession = row.dispatch_required_session_id;
+    if (requiredSession) {
+      const { rowCount } = await this.pool.query(
+        "SELECT 1 FROM mek_accounts WHERE id=$1 AND COALESCE(pending_session_id,session_id)=$2",
+        [row.dispatch_original_account_id, requiredSession],
+      );
+      if (!rowCount || (original && original.sessionId !== requiredSession)) {
+        return this.finish(row, "FAILED", "WHATSAPP_IDENTITY_SESSION_CHANGED", "IDENTITY_SESSION_CHANGED");
+      }
+    }
+
+    const account = canSend(original) ? original : row.dispatch_allow_failover && accounts.find(canSend);
+    if (!account) return this.retry(row, "WHATSAPP_NOT_CONNECTED");
+    const prepared = await this.prepare(row, account);
+    if (!prepared) {
+      await this.expireClaims(row.id);
+      return this.retry(row, "WHATSAPP_NOT_CONNECTED");
+    }
+    const remainingMs = prepared.dispatch_claim_until.getTime() - Date.now();
+    if (remainingMs <= 0) {
+      return this.finish(prepared, "SEND_UNCONFIRMED", "SEND_UNCONFIRMED", "CLAIM_EXPIRED");
+    }
+    if (!canSend(account)) return this.retry(prepared, "WHATSAPP_NOT_CONNECTED");
+
+    let result;
+    try {
+      result = await sendWithDeadline(account.manager, {
+        remoteJid: prepared.remote_jid, text: prepared.content, messageId: prepared.whatsapp_message_id,
+      }, Math.min(this.sendTimeoutMs, remainingMs));
+      if (result?.id !== prepared.whatsapp_message_id) throw new Error("WHATSAPP_MESSAGE_ID_UNCONFIRMED");
+    } catch (error) {
+      if (error?.code === "WHATSAPP_NOT_CONNECTED") {
+        return this.retry(prepared, "WHATSAPP_NOT_CONNECTED");
+      }
+      if (error?.safeToRetry === true) return this.retry(prepared, "WHATSAPP_TEMPORARY_UNAVAILABLE");
+      if (error?.definitelyNotSent === true) {
+        return this.finish(prepared, "FAILED", "WHATSAPP_PERMANENT_REJECTION", "PERMANENT_REJECTION");
+      }
+      return this.finish(prepared, "SEND_UNCONFIRMED", "SEND_UNCONFIRMED", "PROVIDER_UNCONFIRMED");
+    }
+
+    let message;
+    try {
+      message = await account.messageStore.markSent(prepared.request_id, prepared.whatsapp_message_id, result);
+      if (!message) throw new Error("OUTBOUND_RESERVATION_UNAVAILABLE");
+    } catch {
+      return this.finish(prepared, "SEND_UNCONFIRMED", "SENT_BUT_PERSISTENCE_UNCONFIRMED", "ACCEPTED_PERSISTENCE_UNCONFIRMED");
+    }
+
+    const finished = await this.finish(prepared, "SENT", null, "ACCEPTED");
+    try {
+      await this.onSent?.({ message, account, sendResult: result, requestId: prepared.dispatch_request_id });
+    } catch (error) {
+      console.error("[OUTBOUND_QUEUE][ON_SENT]", error.code || error.name);
+    }
+    return finished;
+  }
+
+  async listFailures(limit = 50) {
+    const capped = Math.min(100, Math.max(1, Number(limit) || 50));
+    const { rows } = await this.pool.query(
+      "SELECT id,dispatch_request_id AS request_id,account_id," +
+      " dispatch_original_account_id,dispatch_attempts,dispatch_audit,status,error_code,created_at,updated_at" +
+      " FROM mek_whatsapp_messages WHERE dispatch_original_account_id IS NOT NULL" +
+      " AND status IN ('FAILED','SEND_UNCONFIRMED','ERROR') ORDER BY updated_at DESC,id DESC LIMIT $1",
+      [Math.trunc(capped)],
+    );
+    return rows;
+  }
+
+  async retryFailed(id) {
+    const { rows: [row] } = await this.pool.query(
+      "UPDATE mek_whatsapp_messages SET status='PENDING',error_code=NULL,error_message=NULL,updated_at=now()," +
+      " dispatch_next_at=now(),dispatch_retry_base=dispatch_attempts," +
+      " dispatch_audit=dispatch_audit || jsonb_build_object('attempt',dispatch_attempts,'outcome','MANUAL_RETRY','at',now())" +
+      " WHERE id=$1 AND dispatch_original_account_id IS NOT NULL AND status='FAILED'" +
+      " AND error_code='RETRY_EXHAUSTED' AND sent_at IS NULL AND dispatch_claim_token IS NULL RETURNING *", [id],
+    );
+    return row || null;
+  }
+}

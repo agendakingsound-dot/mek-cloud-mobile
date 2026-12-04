@@ -59,6 +59,7 @@
         <h2 id="accountHeading">Contas</h2>
       </div>
       <div class="admin-account-body">
+        <ul class="admin-account-statuses" id="accountStatuses" aria-label="Estado das contas" hidden></ul>
         <div class="admin-account-controls">
           <label class="field">
             <span>Conta ativa</span>
@@ -80,6 +81,11 @@
         </dl>
         <p class="form-help" id="accountReplacementHint" hidden>Para retomar o número associado e cancelar a troca em andamento, use Reconectar número atual.</p>
         <p class="admin-notice" id="accountNotice" role="status" hidden></p>
+        <details class="admin-outbox" id="outboxFailures">
+          <summary>Falhas recentes de envio</summary>
+          <p class="admin-notice" id="outboxNotice" role="status" hidden></p>
+          <ul class="admin-outbox-list" id="outboxMessages" hidden></ul>
+        </details>
       </div>
     </section>
 

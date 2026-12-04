@@ -11,6 +11,7 @@ import { accountsRouter } from "./accounts-routes.js";
 import { normalizePairingPhone } from "./whatsapp.js";
 import { generateRequestId, normalizePhone, phoneToJid } from "./message-store.js";
 import { getInboxConversation, isInboxConversationKey, isInboxCursor, listInboxConversations } from "./inbox-store.js";
+import { OutboundQueue } from "./outbound-queue.js";
 import { ensureOperationsSchema } from "./operations-store.js";
 import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
 import { operationsRouter } from "./operations-routes.js";
@@ -32,6 +33,14 @@ const startedAt = new Date();
 const pool = createPool();
 const registry = pool ? new AccountRegistry(pool, {
   dryRun: DRY_RUN_ENABLED, ready: () => schemaReady && operationsReady, onInbound: recordWhatsAppLead,
+}) : null;
+const requestedOutboxAttempts = Number(process.env.MEK_OUTBOX_MAX_ATTEMPTS || 4);
+const outbox = pool ? new OutboundQueue(pool, {
+  maxAttempts: Number.isInteger(requestedOutboxAttempts) && requestedOutboxAttempts >= 1 && requestedOutboxAttempts <= 10
+    ? requestedOutboxAttempts : 4,
+  retryDelayMs: 10_000,
+  getAccounts: () => [...registry.entries.values()],
+  onSent: ({ account, message, sendResult }) => recordOutboundEvent(account, message, sendResult, message.request_id),
 }) : null;
 let schemaReady = false;
 let operationsReady = false;
@@ -312,6 +321,17 @@ await bootstrapDatabaseAndWhatsApp();
 
 setInterval(bootstrapDatabaseAndWhatsApp, 15000).unref();
 
+if (outbox && !DRY_RUN_ENABLED) {
+  let dispatching = false;
+  setInterval(async () => {
+    if (!schemaReady || dispatching) return;
+    dispatching = true;
+    try { await outbox.dispatch(); }
+    catch (error) { console.error("[OUTBOX][DISPATCH]", error.code || error.name); }
+    finally { dispatching = false; }
+  }, 1000).unref();
+}
+
 app.get("/health", async (_req, res) => {
   const database = await databaseStatus(pool);
 
@@ -362,12 +382,49 @@ app.get("/api/v1/status", requireApi, selectAccount, (req, res) => {
   });
 });
 
+async function recordOutboundEvent(account, message, sendResult, requestId) {
+  if (!message.customer_id) return;
+  await account.automationStore.ingestEvent({
+    id: `wa-out:${requestId}`, type: "WHATSAPP_NO_RESPONSE",
+    customerId: `mek:${message.customer_id}`, timestamp: sendResult.timestamp,
+    metadata: { customer: message.phone ? { phone: message.phone } : {}, conversationId: message.chat_id },
+  }).catch(error => console.error("[AUTOMATIONS][OUTBOUND_EVENT]", error.code || error.name));
+}
+
+async function enqueueAdminText(req, res, requestId, target, content) {
+  try {
+    const queued = await outbox.enqueue({
+      accountId: req.mekAccount.id, requestId, content, ...target,
+      allowFailover: Boolean(target.conversationId && target.phone),
+    });
+    if (queued.conflict) return res.status(409).json({ ok: false, requestId, error: "REQUEST_ID_CONFLICT" });
+    let message = queued.message;
+    if (!queued.duplicate) {
+      try { message = await outbox.dispatch(message.id) || message; }
+      catch (error) { console.error("[OUTBOX][DISPATCH]", error.code || error.name); }
+    }
+    const waiting = ["PENDING", "PROCESSING", "RETRY_WAIT"].includes(message.status);
+    res.status(queued.duplicate ? 200 : waiting ? 202 : 201).json({
+      ok: !["FAILED", "ERROR"].includes(message.status), requestId, duplicate: queued.duplicate,
+      status: message.status, whatsappMessageId: message.whatsapp_message_id ?? null,
+      phone: message.phone, timestamp: message.sent_at || message.created_at,
+      message: { id: message.id, status: message.status, error_code: message.error_code,
+        account_id: message.account_id, origin_account_id: message.dispatch_original_account_id,
+        conversation_id: message.crm_conversation_id },
+    });
+  } catch (error) {
+    console.error("[OUTBOX][ENQUEUE]", error.code || error.name);
+    res.status(503).json({ ok: false, requestId, error: "MESSAGE_STORE_UNAVAILABLE" });
+  }
+}
+
 async function sendTextMessage(req, res) {
   if (DRY_RUN_ENABLED) {
     return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
   }
   const { messageStore, manager: whatsapp, initialized, retiring } = req.mekAccount;
-  if (!initialized || retiring) {
+  const admin = req.path === "/api/admin/messages/text";
+  if (!admin && (!initialized || retiring)) {
     return res.status(503).json({ error: "MESSAGING_NOT_READY" });
   }
 
@@ -390,19 +447,24 @@ async function sendTextMessage(req, res) {
   }
 
   const sharedKey = req.body?.inboxConversationKey;
-  if (req.path.startsWith("/api/admin/") && sharedKey !== undefined) {
-    if (!isInboxConversationKey(sharedKey)) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
-    if (!whatsapp.getPublicStatus().connected) return res.status(503).json({ error: "WHATSAPP_NOT_CONNECTED" });
-    const accountIds = (await registry.store.list()).map(account => account.id);
-    const conversation = await getInboxConversation(pool, { accountIds, key: sharedKey, limit: 1 });
+  const localKey = req.body?.conversationKey;
+  if (admin && (sharedKey !== undefined || typeof localKey === "string")) {
+    const selected = req.mekAccount;
+    const key = sharedKey !== undefined ? sharedKey
+      : localKey.startsWith("jid:") ? `account:${selected.id}:${localKey}` : localKey;
+    if (!isInboxConversationKey(key)) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
+    const accountIds = sharedKey !== undefined ? (await registry.store.list()).map(account => account.id) : [selected.id];
+    const conversation = await getInboxConversation(pool, { accountIds, key, limit: 1 });
     if (!conversation) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
-    if (!conversation.phone) return res.status(409).json({ error: "CONVERSATION_PHONE_UNAVAILABLE" });
-    target = { phone: conversation.phone, remoteJid: phoneToJid("+" + conversation.phone) };
-  } else if (req.path.startsWith("/api/admin/") && typeof req.body?.conversationKey === "string") {
-    const key = req.body.conversationKey;
-    if (key.length > 150) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
-    target = await messageStore.getConversationTarget(key);
-    if (!target) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
+    const route = conversation.reply_route;
+    if (!route || (!route.phone && (route.account_id !== selected.id || route.session_id !== selected.sessionId))) {
+      return res.status(409).json({ error: "CONVERSATION_PHONE_UNAVAILABLE" });
+    }
+    target = {
+      conversationId: conversation.key, phone: route.phone,
+      remoteJid: route.phone ? phoneToJid("+" + route.phone) : route.remote_jid,
+      requiredSessionId: route.session_id,
+    };
   } else {
     try {
       target = { phone: normalizePhone(req.body?.phone), remoteJid: phoneToJid(req.body?.phone) };
@@ -410,6 +472,7 @@ async function sendTextMessage(req, res) {
       return res.status(400).json({ error: "INVALID_PHONE_NUMBER" });
     }
   }
+  if (admin) return enqueueAdminText(req, res, requestId, target, text);
   const { phone, remoteJid } = target;
   const messageId = generateMessageIDV2();
   let reservation;
@@ -457,13 +520,7 @@ async function sendTextMessage(req, res) {
   try {
     const stored = await messageStore.markSent(requestId, messageId, sendResult);
     if (!stored) throw new Error("Reserva da mensagem indisponível.");
-    if (stored.customer_id) {
-      await req.mekAccount.automationStore.ingestEvent({
-        id: `wa-out:${requestId}`, type: "WHATSAPP_NO_RESPONSE",
-        customerId: `mek:${stored.customer_id}`, timestamp: sendResult.timestamp,
-        metadata: { customer: phone ? { phone } : {}, conversationId: stored.chat_id },
-      }).catch(error => console.error("[AUTOMATIONS][OUTBOUND_EVENT]", error.code || error.name));
-    }
+    await recordOutboundEvent(req.mekAccount, stored, sendResult, requestId);
     return res.status(201).json({
       ok: stored.status !== "ERROR",
       duplicate: false,
@@ -487,6 +544,20 @@ async function sendTextMessage(req, res) {
 
 app.post("/api/v1/messages/text", requireApi, selectAccount, sendTextMessage);
 app.post("/api/admin/messages/text", requireAdmin, selectAccount, sendTextMessage);
+
+app.get("/api/admin/outbox/failures", requireAdmin, async (_req, res) => {
+  if (!outbox || !schemaReady) return res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
+  res.json({ messages: await outbox.listFailures(25) });
+});
+
+app.post("/api/admin/outbox/:id/retry", requireAdmin, sensitive("outbox-retry", 12), async (req, res) => {
+  if (DRY_RUN_ENABLED) return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
+  if (!outbox || !schemaReady) return res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
+  if (!databaseIdCursor(req.params.id)) return res.status(400).json({ error: "INVALID_MESSAGE_ID" });
+  const queued = await outbox.retryFailed(req.params.id);
+  if (!queued) return res.status(409).json({ error: "RETRY_NOT_AVAILABLE" });
+  res.status(202).json({ id: queued.id, status: queued.status });
+});
 
 app.get("/api/v1/messages/:requestId", requireApi, selectAccount, async (req, res) => {
   const { messageStore } = req.mekAccount;
@@ -578,6 +649,10 @@ app.get("/api/admin/inbox/conversations/:key/messages", async (req, res) => {
     const accountIds = (await registry.store.list()).map(row => row.id);
     const result = await getInboxConversation(pool, { ...page, accountIds, key });
     if (!result) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
+    if (result.reply_route?.account_id &&
+        registry.entries.get(result.reply_route.account_id)?.sessionId !== result.reply_route.session_id) {
+      result.reply_route = null;
+    }
     if (/^jid:[1-9]\d{3,29}@messenger$/.test(result.conversationKey)) {
       const owner = registry.entries.get(result.ownerAccountId);
       result.messengerReplyAvailable = Boolean(owner && await messengerReplyAllowed(owner, result.conversationKey.slice(4)));

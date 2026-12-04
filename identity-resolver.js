@@ -1,6 +1,6 @@
 export const PHONE_PATTERN = "^[1-9][0-9]{9,14}$";
 export const PHONE_JID_PATTERN = "^([1-9][0-9]{9,14})(?:_[0-9]+)?(?::[0-9]+)?@(s[.]whatsapp[.]net|c[.]us|hosted)$";
-const LID_JID_PATTERN = "^([0-9]{1,24})(?:_[0-9]+)?(?::[0-9]+)?@(?:hosted[.])?lid$";
+export const LID_JID_PATTERN = "^([0-9]{1,24})(?:_[0-9]+)?(?::[0-9]+)?@(?:hosted[.])?lid$";
 const MESSENGER_JID_PATTERN = "^([0-9]{1,32})@messenger$";
 const phonePattern = new RegExp(PHONE_PATTERN);
 const phoneJidPattern = new RegExp(PHONE_JID_PATTERN);
