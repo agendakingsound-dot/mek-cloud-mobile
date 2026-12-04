@@ -43,6 +43,19 @@ export function automationRoutes({ requireAdmin, requireApi, selectAccount, regi
     const rule = await req.mekAccount.automationStore.duplicateRule(ruleId(req.params.id));
     res.status(201).json({ rule: found(rule) });
   });
+  router.post(base + "/rules/:id/reset-customer", async (req, res) => {
+    const store = req.mekAccount.automationStore;
+    const id = ruleId(req.params.id);
+    const customer = req.body?.customerId;
+    if (typeof customer !== "string" || !customer.startsWith("crm:") || !UUID.test(customer.slice(4))) {
+      throw new AutomationError("INVALID_CUSTOMER", "Identidade do cliente inválida.");
+    }
+    if (found(await store.getRule(id)).trigger.type !== "KEYWORD") {
+      throw new AutomationError("INVALID_TRIGGER", "Esta automação não tem uma trava por cliente.", 409);
+    }
+    const reset = await store.resetKeyword(id, customer.slice(4));
+    res.json({ ok: true, reset });
+  });
   router.delete(base + "/rules/:id", async (req, res) => {
     found(await req.mekAccount.automationStore.deleteRule(ruleId(req.params.id)));
     res.json({ ok: true });

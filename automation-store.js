@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { matchesKeyword, planEvent } from "./automation-model.js";
+import { IdentityResolver, parseIdentity } from "./identity-resolver.js";
 
 const rulesTable = "mek_automation_rules";
 const eventsTable = "mek_automation_events";
 const jobsTable = "mek_automation_jobs";
+const keywordRunsTable = "mek_automation_keyword_runs";
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const nativeId = /^[1-9]\d{0,18}$/;
 const ruleFields = 'id, account_id AS "accountId", config, enabled, created_at AS "createdAt", updated_at AS "updatedAt"';
 const jobFields = `q.id, q.account_id AS "accountId", q.rule_id AS "ruleId", q.event_id AS "eventId",
   q.payload #>> '{event,customerId}' AS "customerId",
@@ -18,6 +23,19 @@ function rule(row) {
   const { config, ...identity } = row;
   return { ...config, ...identity };
 }
+
+function lockKeywordCustomer(client, accountId, ruleId, crmId) {
+  return client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+    [`mek.keyword:${accountId}:${ruleId}:${crmId}`]);
+}
+
+// An earlier account-scoped LID follows the saved source message after verified PN refinement.
+const currentKeywordRuns = `
+  SELECT runs.source_account_id,runs.provider_message_id FROM ${keywordRunsTable} runs
+  JOIN mek_whatsapp_messages source ON (source.account_id,source.id)=(runs.source_account_id,runs.source_message_id)
+  LEFT JOIN mek_crm_identity_directory canonical ON canonical.identity_key=source.crm_conversation_id
+  WHERE runs.account_id=$1 AND runs.rule_id=$2 AND runs.claimed AND runs.reset_at IS NULL
+    AND COALESCE(canonical.id,runs.crm_customer_id)=$3`;
 
 export async function ensureAutomationSchema(pool) {
   const client = await pool.connect();
@@ -89,6 +107,22 @@ export async function ensureAutomationSchema(pool) {
         ON mek_automation_jobs(account_id,available_at,id) WHERE status='PENDING';
       CREATE INDEX IF NOT EXISTS mek_automation_jobs_running
         ON mek_automation_jobs(account_id,claimed_at) WHERE status='RUNNING';
+      CREATE TABLE IF NOT EXISTS ${keywordRunsTable} (
+        account_id text NOT NULL,
+        rule_id uuid NOT NULL,
+        crm_customer_id uuid NOT NULL REFERENCES mek_crm_identity_directory(id),
+        source_account_id text NOT NULL,
+        source_message_id bigint NOT NULL,
+        provider_message_id text NOT NULL,
+        claimed boolean NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        reset_at timestamptz,
+        PRIMARY KEY (source_account_id,provider_message_id),
+        FOREIGN KEY (source_account_id,source_message_id) REFERENCES mek_whatsapp_messages(account_id,id),
+        FOREIGN KEY (account_id,rule_id) REFERENCES mek_automation_rules(account_id,id)
+      );
+      CREATE INDEX IF NOT EXISTS mek_automation_keyword_once
+        ON ${keywordRunsTable}(account_id,rule_id,crm_customer_id) WHERE claimed AND reset_at IS NULL;
       CREATE TABLE IF NOT EXISTS mek_automation_promotion_uses (
         account_id text NOT NULL,
         rule_id uuid NOT NULL,
@@ -283,6 +317,84 @@ export class AutomationStore {
     return rows;
   }
 
+  async planKeywordEvent(event, client) {
+    if (event.type !== "WHATSAPP_MESSAGE_RECEIVED") return 0;
+    const rowId = event.metadata?.whatsappMessageRowId;
+    if (typeof rowId !== "string" || !nativeId.test(rowId) || BigInt(rowId) > 9223372036854775807n) return 0;
+    // Keep the canonical identity stable while processing this account's observed message.
+    await new IdentityResolver(this.pool, this.accountId).lock(client);
+    const { rows: [message] } = await client.query(`
+      SELECT m.remote_jid,m.session_id,m.whatsapp_message_id,m.customer_id,m.chat_id,m.received_at,
+        CASE WHEN m.message_type='TEXT' THEN m.content
+             WHEN m.message_type IN ('IMAGE','VIDEO','DOCUMENT') THEN m.message_details->>'caption' END AS content,
+        directory.id AS crm_id,substring(directory.identity_key FROM '^phone:([1-9][0-9]{9,14})$') AS verified_phone,
+        customer.name,customer.crm_status
+      FROM mek_whatsapp_messages m
+      JOIN mek_customers customer ON (customer.account_id,customer.id)=(m.account_id,m.customer_id)
+      JOIN mek_crm_identity_directory directory ON directory.identity_key=m.crm_conversation_id
+      WHERE m.account_id=$1 AND m.id=$2 AND m.direction='INBOUND' AND m.session_id IS NOT NULL
+        AND m.received_at IS NOT NULL AND m.whatsapp_message_id IS NOT NULL AND m.raw_payload->>'channel' IS NULL
+        AND NOT EXISTS (SELECT 1 FROM ${keywordRunsTable} logged
+          WHERE logged.source_account_id=m.account_id AND logged.provider_message_id=m.whatsapp_message_id)`,
+    [this.accountId, rowId]);
+    if (!message?.content || !["PN", "LID"].includes(parseIdentity(message.remote_jid)?.kind) ||
+        /^(?:sair|stop|parar|cancelar)[.!]?$/i.test(message.content.trim())) return 0;
+
+    const { rows: candidates } = await client.query(`
+      SELECT ${ruleFields} FROM ${rulesTable} r
+      WHERE enabled AND deleted_at IS NULL AND config #>> '{trigger,type}'='KEYWORD'
+        AND (account_id=$1 OR config #>> '{trigger,accountScope}'='ALL')
+        AND NOT EXISTS (SELECT 1 FROM mek_automation_control c WHERE c.account_id=r.account_id AND c.paused)
+      ORDER BY priority DESC,created_at,account_id,id FOR SHARE OF r`, [this.accountId]);
+    for (const candidate of candidates.map(rule)) {
+      if (!matchesKeyword(candidate.trigger, message.content)) continue;
+      const keywordRun = { ruleId: candidate.id, sourceAccountId: this.accountId,
+        sourceCustomerId: `mek:${message.customer_id}`, sourceSessionId: message.session_id };
+      const customer = { ...event.metadata?.customer };
+      delete customer.phone;
+      if (message.verified_phone) customer.phone = message.verified_phone;
+      if (message.name) customer.name = message.name;
+      if (message.crm_status) customer.status = message.crm_status;
+      const planned = { id: `keyword:${this.accountId}:${rowId}`, type: "WHATSAPP_KEYWORD",
+        accountId: candidate.accountId, customerId: `crm:${message.crm_id}`, timestamp: message.received_at.toISOString(),
+        metadata: { ...event.metadata, customer, keywordRun, conversationId: message.chat_id,
+          message: { text: message.content.slice(0, 1500) } } };
+      const tasks = planEvent(planned, [candidate]);
+      if (!tasks.length) continue;
+
+      await lockKeywordCustomer(client, candidate.accountId, candidate.id, message.crm_id);
+      const consumed = candidate.singleExecution && (await client.query(`${currentKeywordRuns} LIMIT 1`,
+        [candidate.accountId, candidate.id, message.crm_id])).rowCount > 0;
+      // Retain suppressed matches so a reset only applies to genuinely new inbound messages.
+      const { rowCount } = await client.query(`
+        INSERT INTO ${keywordRunsTable}
+          (account_id,rule_id,crm_customer_id,source_account_id,source_message_id,provider_message_id,claimed)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
+      [candidate.accountId, candidate.id, message.crm_id, this.accountId, rowId, message.whatsapp_message_id, !consumed]);
+      if (!rowCount || consumed) return 0;
+      await client.query(`
+        INSERT INTO ${eventsTable}(account_id,id,payload,processed_at) VALUES ($1,$2,$3,now())`,
+      [candidate.accountId, planned.id, JSON.stringify(planned)]);
+      const destination = candidate.accountId === this.accountId ? this : new AutomationStore(this.pool, candidate.accountId);
+      return (await destination.enqueueJobs(tasks, client)).length;
+    }
+    return 0;
+  }
+
+  async resetKeyword(ruleId, crmId) {
+    if (typeof ruleId !== "string" || typeof crmId !== "string" || !uuid.test(ruleId) || !uuid.test(crmId)) return 0;
+    return this.transaction(async client => {
+      await lockKeywordCustomer(client, this.accountId, ruleId.toLowerCase(), crmId.toLowerCase());
+      const { rowCount } = await client.query(`
+        WITH previous AS (${currentKeywordRuns})
+        UPDATE ${keywordRunsTable} run SET reset_at=now() FROM previous
+        WHERE (run.source_account_id,run.provider_message_id)=(previous.source_account_id,previous.provider_message_id)
+          AND run.reset_at IS NULL`,
+      [this.accountId, ruleId, crmId]);
+      return rowCount;
+    });
+  }
+
   async processEvents(evaluate, { limit = 25 } = {}) {
     const counts = { processed: 0, queued: 0 };
     const rules = await this.listRules({ enabledOnly: true });
@@ -308,10 +420,11 @@ export class AutomationStore {
         const jobs = await this.enqueueJobs(tasks.map(task => ({
           ...task, eventId: eventRow.id, dedupeKey: task.dedupeKey ?? eventRow.id,
         })), client);
+        const keywordJobs = await this.planKeywordEvent(eventRow.payload, client);
         await client.query(`
           UPDATE ${eventsTable} SET processed_at=now(),error=NULL WHERE account_id=$1 AND id=$2`,
         [this.accountId, eventRow.id]);
-        return { processed: 1, queued: jobs.length };
+        return { processed: 1, queued: jobs.length + keywordJobs };
       });
       if (!outcome) break;
       counts.processed += outcome.processed;

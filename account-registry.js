@@ -89,7 +89,9 @@ export class AccountRegistry {
         store: operationsStore, ready: () => !context.retiring && this.ready(),
         meta: context.meta, dryRun: this.dryRun,
       });
-      context.automationWorker = startAutomationWorker(context, { ready: this.ready, dryRun: this.dryRun });
+      context.automationWorker = startAutomationWorker(context, {
+        ready: this.ready, dryRun: this.dryRun, resolveAccount: id => this.entries.get(id),
+      });
     }
     if (!context.initialized && !context.initialization && !context.retiring) {
       context.initialization = Promise.resolve().then(async () => {

@@ -109,7 +109,8 @@ async function recordWhatsAppLead(accountId, { phone, whatsappMessageId, content
   const event = { id: `wa-in:${whatsappMessageId}`, type: "WHATSAPP_MESSAGE_RECEIVED",
     customerId: `mek:${message.customer_id}`, timestamp: new Date(timestamp).toISOString(),
     metadata: { customer: { ...(name ? { name } : {}), ...(phone ? { phone } : {}) },
-      message: { text: String(content || "").slice(0, 1500) }, conversationId: message.chat_id } };
+      message: { text: String(content || "").slice(0, 1500) }, conversationId: message.chat_id,
+      ...(message.direction === "INBOUND" && message.id ? { whatsappMessageRowId: String(message.id) } : {}) } };
   await account.automationStore.transaction(async client => {
     await account.automationStore.ingestEvent(event, client);
     const { rowCount: previous } = await client.query(`SELECT 1 FROM mek_whatsapp_messages

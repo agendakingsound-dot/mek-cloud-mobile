@@ -8,7 +8,7 @@ export const ERP_EVENTS = [
 export const EVENT_TYPES = [...ERP_EVENTS, "WHATSAPP_FIRST_MESSAGE", "WHATSAPP_MESSAGE_RECEIVED",
   "WHATSAPP_OUTSIDE_HOURS", "WHATSAPP_NO_RESPONSE", "CRM_LEAD_CREATED", "CRM_STAGE_CHANGED"];
 const ACTIONS = ["SEND_WHATSAPP", "UPDATE_CRM", "SET_STAGE", "APPLY_LABEL", "CREATE_REMINDER", "QUEUE_RULE", "LOG_ACTIVITY"];
-const TYPES = ["EVENT", "BIRTHDAY", "DATE", "RECURRING"];
+const TYPES = ["EVENT", "BIRTHDAY", "DATE", "RECURRING", "KEYWORD"];
 const RECURRENCES = ["NONE", "DAILY", "WEEKLY", "MONTHLY", "ANNUAL"];
 const SEGMENTS = ["ALL", "CUSTOMER", "LEAD", "RECURRING", "BIRTHDAY"];
 const MODES = ["AFTER_EVENT", "BEFORE_DATE", "AFTER_DATE", "AT_DATE"];
@@ -175,10 +175,42 @@ function normalizeAction(input) {
   return action;
 }
 
+function keywordText(input, foldAccents) {
+  const normalized = input.normalize(foldAccents ? "NFD" : "NFC").toLowerCase().trim().replace(/\s+/gu, " ");
+  return foldAccents ? normalized.replace(/\p{M}/gu, "") : normalized;
+}
+
+function normalizeKeywordTrigger(input) {
+  const { foldAccents = true, matchMode = "CONTAINS", accountScope = "ACCOUNT" } = input;
+  if (typeof foldAccents !== "boolean" || !Array.isArray(input.keywords) ||
+      !input.keywords.length || input.keywords.length > 50) invalid("palavras-chave");
+  const keywords = new Map();
+  for (const word of input.keywords) {
+    const original = text(word, 160, "palavra-chave", true);
+    const normalized = keywordText(original, foldAccents);
+    if (!normalized) invalid("palavra-chave");
+    if (!keywords.has(normalized)) keywords.set(normalized, original);
+  }
+  return { type: "KEYWORD", keywords: [...keywords.values()], foldAccents,
+    matchMode: choice(matchMode, ["CONTAINS", "EXACT"], "modo de correspondência"),
+    accountScope: choice(accountScope, ["ACCOUNT", "ALL"], "escopo") };
+}
+
+export function matchesKeyword(trigger, content) {
+  if (trigger.type !== "KEYWORD" || typeof content !== "string") return false;
+  const phrase = keywordText(content, trigger.foldAccents);
+  if (!phrase) return false;
+  return trigger.keywords.some(word => {
+    const keyword = keywordText(word, trigger.foldAccents);
+    return trigger.matchMode === "EXACT" ? phrase === keyword : phrase.includes(keyword);
+  });
+}
+
 export function normalizeRule(input) {
   if (!object(input) || !object(input.trigger) || !Array.isArray(input.actions) || !input.actions.length || input.actions.length > 20) invalid("gatilho e ações");
   const type = choice(input.trigger.type, TYPES, "gatilho");
-  const eventType = type === "EVENT" ? choice(input.trigger.eventType, EVENT_TYPES, "evento") : null;
+  const trigger = type === "KEYWORD" ? normalizeKeywordTrigger(input.trigger)
+    : { type, eventType: type === "EVENT" ? choice(input.trigger.eventType, EVENT_TYPES, "evento") : null };
   const schedule = input.schedule ?? {};
   const audience = input.audience ?? {};
   if (!object(schedule) || !object(audience) || (input.enabled !== undefined && typeof input.enabled !== "boolean")) invalid("agendamento");
@@ -214,7 +246,7 @@ export function normalizeRule(input) {
   const recurrence = type === "BIRTHDAY" ? "ANNUAL" : choice(schedule.recurrence || "NONE", RECURRENCES, "recorrência");
   if (type === "RECURRING" && recurrence === "NONE") invalid("recorrência");
   return {
-    name: text(input.name, 120, "nome", true), category, trigger: { type, eventType },
+    name: text(input.name, 120, "nome", true), category, trigger,
     enabled: input.enabled === true, conditions: normalizeConditions(input.conditions), actions,
     audience: { segment: choice(audience.segment ?? "ALL", SEGMENTS, "público") },
     priority: integer(input.priority ?? 0, 0, 100, "prioridade"), validFrom, validTo,
@@ -305,9 +337,13 @@ export function nextAllowed(rule, time) {
 
 export function planEvent(event, rules, now = Date.now(), anniversary = null) {
   const chain = event.type === "AUTOMATION_CHAINED" ? event.metadata?.workflow : null;
+  const keyword = event.type === "WHATSAPP_KEYWORD";
   return rules.flatMap(rule => {
-    if (!rule.enabled || (chain ? rule.id !== chain.targetRuleId : !anniversary && (rule.trigger.type !== "EVENT" ||
-        (rule.trigger.eventType !== event.type && !(rule.trigger.eventType === "WHATSAPP_OUTSIDE_HOURS" && event.type === "WHATSAPP_MESSAGE_RECEIVED"))))) return [];
+    if (!rule.enabled) return [];
+    if (keyword || rule.trigger.type === "KEYWORD") {
+      if (!keyword || rule.trigger.type !== "KEYWORD" || event.metadata?.keywordRun?.ruleId !== rule.id) return [];
+    } else if (chain ? rule.id !== chain.targetRuleId : !anniversary && (rule.trigger.type !== "EVENT" ||
+        (rule.trigger.eventType !== event.type && !(rule.trigger.eventType === "WHATSAPP_OUTSIDE_HOURS" && event.type === "WHATSAPP_MESSAGE_RECEIVED")))) return [];
     if (!chain && rule.trigger.eventType === "WHATSAPP_OUTSIDE_HOURS") {
       const hour = Number(AREA.format(new Date(timeValue(event.timestamp))).slice(11, 13));
       if (hour >= (rule.schedule.officeStartHour ?? 9) && hour < (rule.schedule.officeEndHour ?? 18)) return [];
@@ -332,6 +368,7 @@ export function planEvent(event, rules, now = Date.now(), anniversary = null) {
 
 export function scheduledEvent(rule, subject, now = Date.now()) {
   const { schedule, trigger } = rule;
+  if (trigger.type === "KEYWORD") return null;
   const day = AREA.format(new Date(now)).slice(0, 10);
   const year = Number(day.slice(0, 4));
   let occurrence = day;

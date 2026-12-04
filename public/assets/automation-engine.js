@@ -15,7 +15,8 @@ const eventNames = {
   WHATSAPP_OUTSIDE_HOURS: "Mensagem fora do expediente", WHATSAPP_NO_RESPONSE: "Mensagem sem resposta",
   CRM_LEAD_CREATED: "Novo lead", CRM_STAGE_CHANGED: "Mudança de etapa do funil",
 };
-const triggers = { EVENT: "Evento do ERP, CRM ou WhatsApp", BIRTHDAY: "Aniversário do cliente no ERP", DATE: "Data específica", RECURRING: "Recorrência" };
+const triggers = { EVENT: "Evento do ERP, CRM ou WhatsApp", KEYWORD: "Palavra-chave recebida", BIRTHDAY: "Aniversário do cliente no ERP", DATE: "Data específica", RECURRING: "Recorrência" };
+const crmCustomerId = /^crm:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const recurrence = { DAILY: "Diária", WEEKLY: "Semanal", MONTHLY: "Mensal", ANNUAL: "Anual" };
 const segments = { ALL: "Todos", CUSTOMER: "Clientes", LEAD: "Leads", RECURRING: "Clientes recorrentes", BIRTHDAY: "Aniversariantes" };
 const comparisons = { EQ: "Igual a", NE: "Diferente de", GT: "Maior que", GTE: "Maior ou igual", LT: "Menor que", LTE: "Menor ou igual", CONTAINS: "Contém", EXISTS: "Existe" };
@@ -188,6 +189,7 @@ function actionEditor(items, availableLabels, availableRules) {
   const list = node("div", null, "ops-automation-fields");
   const add = button("+ Adicionar ação");
   const rows = [];
+  let keywordMode = false;
 
   function append(action = {}) {
     const wrapper = node("div", null, "ops-automation-fields ops-automation-row");
@@ -209,6 +211,7 @@ function actionEditor(items, availableLabels, availableRules) {
     ruleId.required = true;
     const title = input("text", action.title, { required: true, maxLength: 180 });
     const fields = {
+      type: field("Ação", type),
       minutes: field("Intervalo em minutos", minutes, "60 para 1 hora ou 1440 para 1 dia."),
       dateField: field("Campo de data do ERP", dateField),
       at: field("Data e hora", at),
@@ -224,59 +227,64 @@ function actionEditor(items, availableLabels, availableRules) {
     message.required = true;
     const titleTag = node("strong");
     const remove = button("Remover ação", "quiet");
+    const response = () => keywordMode && rows[0] === row;
+    const selectedType = () => response() ? "SEND_WHATSAPP" : type.value;
+    const selectedProvider = () => response() ? "BAILEYS" : provider.value;
     const row = {
-      wrapper, titleTag,
+      titleTag, remove, sync,
       read() {
         const when = { mode: mode.value };
         if (mode.value === "AT_DATE") when.date = iso(at);
         else when.minutes = Number(minutes.value);
         if (["BEFORE_DATE", "AFTER_DATE"].includes(mode.value)) when.dateField = dateField.value.trim() || "event_date";
-        const properties = { type: type.value, when };
-        if (type.value === "SEND_WHATSAPP") {
-          properties.provider = provider.value;
-          if (provider.value === "BAILEYS") properties.message = message.value.trim();
+        const properties = { type: selectedType(), when };
+        if (properties.type === "SEND_WHATSAPP") {
+          properties.provider = selectedProvider();
+          if (properties.provider === "BAILEYS") properties.message = message.value.trim();
           else Object.assign(properties, { templateId: templateId.value.trim(), language: language.value.trim() });
         }
-        if (type.value === "SET_STAGE") properties.stage = stage.value;
-        if (type.value === "UPDATE_CRM") Object.assign(properties, { notes: notes.value.trim(), status: status.value.trim() });
-        if (type.value === "APPLY_LABEL") properties.labelId = labelId.value;
-        if (type.value === "QUEUE_RULE") properties.ruleId = ruleId.value;
-        if (["CREATE_REMINDER", "LOG_ACTIVITY"].includes(type.value)) properties.title = title.value.trim();
+        if (properties.type === "SET_STAGE") properties.stage = stage.value;
+        if (properties.type === "UPDATE_CRM") Object.assign(properties, { notes: notes.value.trim(), status: status.value.trim() });
+        if (properties.type === "APPLY_LABEL") properties.labelId = labelId.value;
+        if (properties.type === "QUEUE_RULE") properties.ruleId = ruleId.value;
+        if (["CREATE_REMINDER", "LOG_ACTIVITY"].includes(properties.type)) properties.title = title.value.trim();
         return properties;
       },
     };
     function sync() {
-      const sending = type.value === "SEND_WHATSAPP";
+      const currentAction = selectedType();
+      const sending = currentAction === "SEND_WHATSAPP";
+      show(fields.type, !response());
       show(fields.minutes, mode.value !== "AT_DATE");
       show(fields.dateField, ["BEFORE_DATE", "AFTER_DATE"].includes(mode.value));
       show(fields.at, mode.value === "AT_DATE");
-      show(fields.provider, sending);
-      show(fields.text, sending && provider.value === "BAILEYS");
-      show(fields.template, sending && provider.value === "META");
-      show(fields.stage, type.value === "SET_STAGE");
-      show(fields.crm, type.value === "UPDATE_CRM");
-      show(fields.label, type.value === "APPLY_LABEL");
-      show(fields.rule, type.value === "QUEUE_RULE");
-      show(fields.title, ["CREATE_REMINDER", "LOG_ACTIVITY"].includes(type.value));
+      show(fields.provider, sending && !response());
+      show(fields.text, sending && selectedProvider() === "BAILEYS");
+      show(fields.template, sending && selectedProvider() === "META");
+      show(fields.stage, currentAction === "SET_STAGE");
+      show(fields.crm, currentAction === "UPDATE_CRM");
+      show(fields.label, currentAction === "APPLY_LABEL");
+      show(fields.rule, currentAction === "QUEUE_RULE");
+      show(fields.title, ["CREATE_REMINDER", "LOG_ACTIVITY"].includes(currentAction));
     }
-    wrapper.append(titleTag, pair(field("Ação", type), field("Quando executar", mode)),
-      ...Object.values(fields), remove);
+    const { type: actionType, ...actionFields } = fields;
+    wrapper.append(titleTag, pair(actionType, field("Quando executar", mode)), ...Object.values(actionFields), remove);
     for (const control of [type, mode, provider]) control.addEventListener("change", sync);
     remove.addEventListener("click", () => {
       rows.splice(rows.indexOf(row), 1);
       wrapper.remove();
       renumber();
     });
-    rows.push({ ...row, remove });
+    rows.push(row);
     list.append(wrapper);
     renumber();
-    sync();
   }
 
   function renumber() {
     rows.forEach((row, index) => {
-      row.titleTag.textContent = "Ação " + (index + 1);
-      row.remove.hidden = rows.length <= 1;
+      row.titleTag.textContent = keywordMode && index === 0 ? "Resposta automática em texto livre" : "Ação " + (index + 1);
+      row.remove.hidden = rows.length <= 1 || (keywordMode && index === 0);
+      row.sync();
     });
     add.disabled = rows.length >= 20;
   }
@@ -284,7 +292,14 @@ function actionEditor(items, availableLabels, availableRules) {
   section.append(list, add);
   for (const action of items?.length ? items : [{}]) append(action);
   add.addEventListener("click", () => append());
-  return { section, read: () => rows.map(row => row.read()) };
+  return {
+    section,
+    read: () => rows.map(row => row.read()),
+    setKeywordMode(enabled) {
+      keywordMode = enabled;
+      renumber();
+    },
+  };
 }
 
 function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
@@ -308,6 +323,24 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
   const trigger = select(triggers, rule.trigger?.type || "EVENT");
   const eventType = select(eventTypes, rule.trigger?.eventType);
   eventType.required = true;
+  const keywords = area(rule.trigger?.keywords?.join("\n"), 8100);
+  keywords.required = true;
+  const matchMode = select({ CONTAINS: "Contém a palavra ou expressão", EXACT: "Mensagem exatamente igual" }, rule.trigger?.matchMode || "CONTAINS");
+  const foldAccents = check("Ignorar acentos", rule.trigger?.foldAccents ?? true);
+  const accountScope = select({ ACCOUNT: "Esta conta", ALL: "Todas as contas" }, rule.trigger?.accountScope || "ACCOUNT");
+  const keywordFields = node("div", null, "ops-automation-fields");
+  keywordFields.append(field("Palavras-chave e sinônimos", keywords, "Escreva uma palavra ou expressão por linha. Até 50 expressões de 160 caracteres."),
+    pair(field("Correspondência", matchMode), field("Contas que podem acionar a regra", accountScope)), foldAccents.wrapper);
+  const readKeywords = () => [...new Set(keywords.value.split(/\r?\n/).map(word => word.trim()).filter(Boolean))];
+  function validateKeywords() {
+    const entries = readKeywords();
+    let message = "";
+    if (trigger.value === "KEYWORD") {
+      if (!entries.length) message = "Informe pelo menos uma palavra-chave.";
+      else if (entries.length > 50 || entries.some(word => word.length > 160)) message = "Use até 50 expressões de 160 caracteres.";
+    }
+    keywords.setCustomValidity(message);
+  }
   const date = input("date", schedule.date, { required: true });
   const time = input("time", schedule.time || "09:00", { required: true });
   const repetition = select(recurrence, schedule.recurrence && schedule.recurrence !== "NONE" ? schedule.recurrence : "DAILY");
@@ -322,29 +355,42 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
   const timeField = field("Horário em Brasília", time);
   const recurrenceField = field("Repetição", repetition);
   const birthdayField = field("Dias antes do aniversário", daysBefore, "Use 0 para o dia do aniversário.");
-  triggering.append(field("Quando", trigger), eventField, dateField, timeField, recurrenceField, birthdayField,
+  triggering.append(field("Quando", trigger), eventField, keywordFields, dateField, timeField, recurrenceField, birthdayField,
     officeFields, pair(field("Permitir a partir da hora", start), field("Permitir até a hora", end)));
 
+  const editor = actionEditor(rule.actions, labels, availableRules);
+
   function syncTrigger() {
+    const isKeyword = trigger.value === "KEYWORD";
     show(eventField, trigger.value === "EVENT");
+    show(keywordFields, isKeyword);
     show(dateField, ["DATE", "RECURRING"].includes(trigger.value));
-    show(timeField, trigger.value !== "EVENT");
+    show(timeField, ["DATE", "BIRTHDAY", "RECURRING"].includes(trigger.value));
     show(recurrenceField, trigger.value === "RECURRING");
     show(birthdayField, trigger.value === "BIRTHDAY");
     show(officeFields, trigger.value === "EVENT" && eventType.value === "WHATSAPP_OUTSIDE_HOURS");
+    singleExecution.wrapper.lastElementChild.textContent = isKeyword ? "Responder apenas uma vez por cliente" : "Execução única por evento";
+    validateKeywords();
+    editor.setKeywordMode(isKeyword);
   }
 
   trigger.addEventListener("change", syncTrigger);
   eventType.addEventListener("change", syncTrigger);
+  keywords.addEventListener("input", validateKeywords);
   syncTrigger();
   const conditions = conditionEditor(rule.conditions?.items, rule.conditions?.operator);
   const promotion = promotionEditor(rule.promotion);
-  const editor = actionEditor(rule.actions, labels, availableRules);
   content.append(identity, triggering, conditions.section, editor.section, promotion.section);
   return {
     content, name,
     read() {
       const type = trigger.value;
+      const selectedTrigger = { type };
+      if (type === "EVENT") selectedTrigger.eventType = eventType.value;
+      if (type === "KEYWORD") Object.assign(selectedTrigger, {
+        keywords: readKeywords(), matchMode: matchMode.value,
+        foldAccents: foldAccents.control.checked, accountScope: accountScope.value,
+      });
       const selectedSchedule = {
         time: time.value,
         recurrence: type === "BIRTHDAY" ? "ANNUAL" : type === "RECURRING" ? repetition.value : "NONE",
@@ -355,7 +401,7 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
       if (["DATE", "RECURRING"].includes(type)) selectedSchedule.date = date.value;
       return {
         name: name.value.trim(), category: category.value, enabled: enabled.control.checked,
-        trigger: type === "EVENT" ? { type, eventType: eventType.value } : { type },
+        trigger: selectedTrigger,
         conditions: conditions.read(), audience: { segment: audience.value }, schedule: selectedSchedule,
         priority: Number(priority.value), validFrom: iso(from), validTo: iso(to),
         singleExecution: singleExecution.control.checked, actions: editor.read(), promotion: promotion.read(),
@@ -367,6 +413,7 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
 function triggerTitle(rule, events) {
   const { trigger = {}, schedule = {} } = rule;
   if (trigger.type === "EVENT") return events[trigger.eventType] || trigger.eventType || triggers.EVENT;
+  if (trigger.type === "KEYWORD") return [triggers.KEYWORD, trigger.accountScope === "ALL" ? "Todas as contas" : "Esta conta"].join(" · ");
   if (trigger.type === "BIRTHDAY") {
     const priorDays = -(schedule.offsetMinutes || 0) / 1440;
     return priorDays > 0
@@ -458,7 +505,19 @@ export function automationPanel({ api, confirmAction, accountName }) {
     if (accepted && started === epoch) await update(() => api(path(rule), { method: "DELETE" }));
   }
 
-  async function historyFor(rule) {
+  async function releaseKeywordReply(rule, customerId, control) {
+    const started = epoch;
+    control.disabled = true;
+    try {
+      const accepted = await confirmAction("Liberar nova resposta", "A regra poderá responder novamente a este cliente quando ele enviar uma palavra-chave.", "Liberar resposta");
+      if (!accepted || started !== epoch || !history.open) return;
+      await api(path(rule, "/reset-customer"), { method: "POST", body: { customerId } });
+      if (started === epoch && history.open) await historyFor(rule, "Nova resposta liberada para este cliente.");
+    } catch (reason) { if (started === epoch && history.open) error(historyStatus, reason); }
+    finally { control.disabled = false; }
+  }
+
+  async function historyFor(rule, feedback = "") {
     const started = epoch;
     byId("ops-automation-history-title").textContent = rule.name;
     historyList.replaceChildren();
@@ -470,17 +529,27 @@ export function automationPanel({ api, confirmAction, accountName }) {
       historyList.replaceChildren(...jobs.map(job => {
         const row = node("li");
         const detail = node("div");
-        const action = job.action?.type || job.actionType || job.action_type;
+        const action = job.action?.type || job.actionType || job.action_type || job.payload?.action?.type;
         const due = job.executedAt || job.executed_at || job.dueAt || job.scheduledAt || job.scheduled_at;
         detail.append(node("strong", actions[action] || action || "Execução"));
         if (due) detail.append(node("small", displayDate(due), "ops-subline"));
         if (typeof job.error === "string" && /^[A-Z0-9_]{1,64}$/.test(job.error)) {
           detail.append(node("small", job.error, "ops-subline"));
         }
-        row.append(detail, node("span", statuses[job.status] || job.status || "Pendente", "ops-badge"));
+        const controls = node("div", null, "ops-automation-actions");
+        controls.append(node("span", statuses[job.status] || job.status || "Pendente", "ops-badge"));
+        if (rule.trigger?.type === "KEYWORD" && typeof job.customerId === "string" && crmCustomerId.test(job.customerId)) {
+          const customer = job.customerName || job.payload?.event?.metadata?.customer?.name || "Cliente " + job.customerId.slice(-8);
+          detail.append(node("small", customer, "ops-subline"));
+          const release = button("Liberar nova resposta", "quiet");
+          release.setAttribute("aria-label", "Liberar nova resposta para " + customer);
+          release.addEventListener("click", () => releaseKeywordReply(rule, job.customerId, release));
+          controls.append(release);
+        }
+        row.append(detail, controls);
         return row;
       }));
-      note(historyStatus, jobs.length ? "" : "Ainda não há execuções para esta automação.");
+      note(historyStatus, feedback || (jobs.length ? "" : "Ainda não há execuções para esta automação."));
     } catch (reason) { if (started === epoch) error(historyStatus, reason); }
   }
 
