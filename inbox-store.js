@@ -1,33 +1,11 @@
-import { PHONE_JID_PATTERN, PHONE_PATTERN } from "./identity-resolver.js";
-import { conversationMessage, conversationRows } from "./message-store.js";
+import { conversationMessage, sharedConversationRows } from "./message-store.js";
 
 const inboxKeyPattern = /^(?:phone:[1-9]\d{9,14}|account:[A-Za-z0-9_-]{1,64}:jid:[^\s/\\]{1,145})$/;
 const cursorPattern = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\|([1-9]\d{0,18})$/;
 const maxId = 9223372036854775807n;
 const microsecondFormat = 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"';
 
-const lidAddress = "@(hosted[.])?lid$";
-const verifiedPhone = `cm.contact_phone ~ '${PHONE_PATTERN}' AND (
-  substring(cm.remote_jid FROM '${PHONE_JID_PATTERN}')=cm.contact_phone
-  OR (cm.remote_jid ~ '${lidAddress}' AND (pn.customer_id IS NOT NULL OR
-      substring(legacy.raw_payload #>> '{key,remoteJidAlt}' FROM '${PHONE_JID_PATTERN}')=cm.contact_phone))
-)`;
-
-const inboxRows = `${conversationRows("ANY($1::text[])")},
-  inbox_rows AS (
-    SELECT cm.*,
-      CASE WHEN ${verifiedPhone} THEN 'phone:' || cm.contact_phone
-           ELSE 'account:' || cm.account_id || ':' ||
-             CASE WHEN cm.conversation_key LIKE 'jid:%' THEN cm.conversation_key ELSE 'jid:' || cm.remote_jid END
-      END AS inbox_key,
-      CASE WHEN ${verifiedPhone} THEN cm.contact_phone END AS inbox_phone,
-      COALESCE(cm.sent_at,cm.received_at,cm.created_at) AS message_at
-    FROM chat_messages cm
-    LEFT JOIN mek_customer_identities pn ON (pn.account_id,pn.customer_id,pn.value)=(cm.account_id,cm.customer_id,cm.contact_phone)
-      AND pn.kind='PN' AND cm.remote_jid ~ '${lidAddress}'
-    LEFT JOIN mek_whatsapp_messages legacy ON (legacy.account_id,legacy.id)=(cm.account_id,cm.id)
-      AND cm.customer_id IS NULL AND cm.remote_jid ~ '${lidAddress}'
-  )`;
+const inboxRows = sharedConversationRows("ANY($1::text[])");
 
 function sourceRows(rows) {
   return `source_first AS (
@@ -164,8 +142,11 @@ export async function getInboxConversation(pool, { accountIds, key, before = nul
     inbox_key: _inboxKey, phone: _phone, ownerAccountId: _owner, sourceAccountIds: _sources,
     conversationKey: _conversationKey, customerId: _customerId, customerName: _customerName, chatId: _chatId,
     cursor_at, session_id, ...row
-  }) => conversationMessage({ ...row, conversation_id: canonicalKey, timestamp: cursor_at,
+  }) => conversationMessage({ ...row, conversation_id: canonicalKey,
+    received_by_account_id: row.direction === "INBOUND" ? row.account_id : null,
+    sent_by_account_id: row.direction === "OUTBOUND" ? row.account_id : null,
+    timestamp: cursor_at,
     session_id: sessionId(session_id) || sessionId(row.raw_payload?.sessionId) })).reverse();
-  return { key: canonicalKey, phone, ownerAccountId, sourceAccountIds,
+  return { key: canonicalKey, conversation_id: canonicalKey, phone, ownerAccountId, sourceAccountIds,
     conversationKey, customerId, customerName, chatId, messages, nextBefore };
 }

@@ -289,8 +289,9 @@ test("reservas e entregas mantêm o histórico consistente no PostgreSQL", {
       FROM generate_series(1,275) AS n`, [jid]);
     await ensureMessagingAccountsSchema(pool);
     const {rows: [result]} = await pool.query(`SELECT count(*)::int total, count(DISTINCT customer_id)::int customers,
-      count(DISTINCT chat_id)::int chats, count(DISTINCT content)::int contents FROM mek_whatsapp_messages
-      WHERE account_id='primary' AND remote_jid=$1`, [jid]);
-    assert.deepEqual(result, { total: 275, customers: 1, chats: 1, contents: 275 });
+      count(DISTINCT chat_id)::int chats, count(DISTINCT content)::int contents,
+      count(*) FILTER (WHERE crm_conversation_id=$2)::int canonical FROM mek_whatsapp_messages
+      WHERE account_id='primary' AND remote_jid=$1`, [jid, "phone:12025550188"]);
+    assert.deepEqual(result, { total: 275, customers: 1, chats: 1, contents: 275, canonical: 275 });
   });
 });

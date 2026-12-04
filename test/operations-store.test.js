@@ -150,9 +150,10 @@ test("a operação usa dados reais e protege a fila de disparos no PostgreSQL", 
     assert.equal(delivered.messageId, "wamid.receipt-early");
 
     const { rows: [history] } = await pool.query(`
-      SELECT phone, direction, message_type, content, status, raw_payload, sent_at, delivered_at, read_at
+      SELECT phone, direction, message_type, content, status, raw_payload, sent_at, delivered_at, read_at, crm_conversation_id
       FROM mek_whatsapp_messages WHERE whatsapp_message_id=$1`, ["wamid.receipt-early"]);
     assert.equal(history.phone, job.phone);
+    assert.equal(history.crm_conversation_id, "phone:" + job.phone);
     assert.equal(history.direction, "OUTBOUND");
     assert.equal(history.message_type, "TEMPLATE");
     assert.equal(history.content, "Modelo: agenda_setembro");

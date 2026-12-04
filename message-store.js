@@ -4,10 +4,11 @@ import { createMediaStorage } from "./media-storage.js";
 import { extractMessageContent } from "./whatsapp-message.js";
 
 const DELIVERY_PROGRESS = ["PENDING", "SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"];
-export const conversationRows = accountParam => `
+export const conversationRows = (accountParam, messagePredicate = "") => `
   WITH identity AS (
     SELECT m.id, m.account_id, m.remote_jid, m.direction, m.content, m.message_type, m.status,
-           m.created_at, m.sent_at, m.received_at, m.customer_id, m.chat_id, m.lid, c.name AS customer_name,
+           m.created_at, m.sent_at, m.received_at, m.customer_id, m.chat_id, m.lid, m.crm_conversation_id,
+           c.name AS customer_name,
            COALESCE(
              c.phone,
              CASE WHEN m.customer_id IS NULL THEN COALESCE(
@@ -24,10 +25,49 @@ export const conversationRows = accountParam => `
     FROM mek_whatsapp_messages m
     LEFT JOIN mek_customers c ON (c.account_id,c.id)=(m.account_id,m.customer_id)
     WHERE m.account_id=${accountParam} AND m.remote_jid !~ '@(broadcast|newsletter)$'
+      ${messagePredicate ? `AND (${messagePredicate})` : ""}
   ), chat_messages AS (
     SELECT *, COALESCE('phone:' || contact_phone, 'jid:' || lid || '@lid', 'jid:' || remote_jid) AS conversation_key
     FROM identity
   )`;
+
+const lidAddress = "@(hosted[.])?lid$";
+const sharedPhonePattern = "^phone:([1-9][0-9]{9,14})$";
+const verifiedPhone = `cm.contact_phone ~ '${PHONE_PATTERN}' AND (
+  substring(cm.remote_jid FROM '${PHONE_JID_PATTERN}')=cm.contact_phone
+  OR (cm.remote_jid ~ '${lidAddress}' AND (pn.customer_id IS NOT NULL OR
+      substring(legacy.raw_payload #>> '{key,remoteJidAlt}' FROM '${PHONE_JID_PATTERN}')=cm.contact_phone))
+)`;
+
+export const sharedConversationRows = (accountParam, messagePredicate = "") => `
+  ${conversationRows(accountParam, messagePredicate)}, inbox_proof AS (
+    SELECT cm.*, CASE WHEN ${verifiedPhone} THEN cm.contact_phone END AS verified_phone,
+      'account:' || cm.account_id || ':' || CASE WHEN cm.conversation_key LIKE 'jid:%'
+        THEN cm.conversation_key ELSE 'jid:' || cm.remote_jid END AS scoped_key
+    FROM chat_messages cm
+    LEFT JOIN mek_customer_identities pn ON (pn.account_id,pn.customer_id,pn.value)=(cm.account_id,cm.customer_id,cm.contact_phone)
+      AND pn.kind='PN' AND cm.remote_jid ~ '${lidAddress}'
+    LEFT JOIN mek_whatsapp_messages legacy ON (legacy.account_id,legacy.id)=(cm.account_id,cm.id)
+      AND cm.customer_id IS NULL AND cm.remote_jid ~ '${lidAddress}'
+  ), inbox_keys AS (
+    SELECT proof.*, COALESCE(crm_conversation_id,'phone:' || verified_phone,scoped_key) AS inbox_key
+    FROM inbox_proof proof
+  ), inbox_rows AS (
+    SELECT keys.*, substring(inbox_key FROM '${sharedPhonePattern}') AS inbox_phone,
+      COALESCE(sent_at,received_at,created_at) AS message_at FROM inbox_keys keys
+  )`;
+
+function setSharedConversation(client, accountParam, predicate, values, returnRows = false) {
+  const assign = `COALESCE('phone:' || next.verified_phone,m.crm_conversation_id,next.scoped_key)`;
+  return client.query(`
+    ${sharedConversationRows(accountParam, predicate)}
+    UPDATE mek_whatsapp_messages m SET crm_conversation_id=${assign}
+    FROM inbox_rows next
+    WHERE (m.account_id,m.id)=(next.account_id,next.id)
+      AND (m.crm_conversation_id IS NULL OR m.crm_conversation_id NOT LIKE 'phone:%')
+      AND m.crm_conversation_id IS DISTINCT FROM ${assign}
+    ${returnRows ? "RETURNING m.*" : ""}`, values);
+}
 
 const conversationTarget = `target AS (
   SELECT conversation_key FROM chat_messages
@@ -79,7 +119,8 @@ export async function ensureMessagingAccountsSchema(pool) {
         ADD COLUMN IF NOT EXISTS chat_id bigint,
         ADD COLUMN IF NOT EXISTS lid text,
         ADD COLUMN IF NOT EXISTS message_details jsonb NOT NULL DEFAULT '{}',
-        ADD COLUMN IF NOT EXISTS session_id text;
+        ADD COLUMN IF NOT EXISTS session_id text,
+        ADD COLUMN IF NOT EXISTS crm_conversation_id text;
       CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_id
         ON mek_whatsapp_messages(account_id,id);
       CREATE TABLE IF NOT EXISTS mek_message_media (
@@ -117,7 +158,7 @@ export async function ensureMessagingAccountsSchema(pool) {
   let cursor = "0";
   for (;;) {
     const {rows} = await pool.query(`
-      SELECT id,remote_jid,phone,raw_payload FROM mek_whatsapp_messages
+      SELECT id,remote_jid,raw_payload FROM mek_whatsapp_messages
       WHERE account_id='primary' AND chat_id IS NULL AND id>$1
         AND remote_jid ~ '@(s[.]whatsapp[.]net|c[.]us|hosted|lid|hosted[.]lid|messenger|g[.]us)$'
       ORDER BY id LIMIT 250`, [cursor]);
@@ -125,11 +166,10 @@ export async function ensureMessagingAccountsSchema(pool) {
     const groups = new Map();
     for (const row of rows) {
       const input = {
-        phone: row.phone,
         alternateJid: row.raw_payload?.key?.remoteJidAlt,
         name: row.raw_payload?.pushName,
       };
-      const key = JSON.stringify([row.remote_jid, input.phone, input.alternateJid, input.name]);
+      const key = JSON.stringify([row.remote_jid, input.alternateJid, input.name]);
       if (!groups.has(key)) groups.set(key, { remoteJid: row.remote_jid, input, ids: [] });
       groups.get(key).ids.push(row.id);
     }
@@ -138,6 +178,20 @@ export async function ensureMessagingAccountsSchema(pool) {
         await store.linkMessageIdentityWithClient(client, ids, remoteJid, input);
       }
     });
+    cursor = rows.at(-1).id;
+  }
+  // Rows from previous app versions keep their account and local identity.
+  // Backfill only missing shared IDs, with bounded writes even on a large history.
+  const {rows: [{ maximum }]} = await pool.query("SELECT COALESCE(max(id),0) AS maximum FROM mek_whatsapp_messages");
+  cursor = "0";
+  for (;;) {
+    const {rows} = await pool.query(`
+      SELECT account_id,id FROM mek_whatsapp_messages
+      WHERE crm_conversation_id IS NULL AND id>$1 AND id<=$2 AND remote_jid !~ '@(broadcast|newsletter)$'
+      ORDER BY id LIMIT 250`, [cursor, maximum]);
+    if (!rows.length) break;
+    const accounts = [...new Set(rows.map(row => row.account_id))];
+    await setSharedConversation(pool, "ANY($1::text[])", "m.id=ANY($2::bigint[])", [accounts, rows.map(row => row.id)]);
     cursor = rows.at(-1).id;
   }
   // Keep legacy writers compatible while the historical rows are being linked.
@@ -235,13 +289,24 @@ export class MessageStore {
 
   async linkMessageIdentityWithClient(client, id, remoteJid, input) {
     const identity = await this.identity.resolve({ ...input, remoteJid }, client);
-    if (!identity.chatId) return null;
     const batch = Array.isArray(id);
-    const {rows: [row]} = await client.query(`
-      UPDATE mek_whatsapp_messages SET customer_id=$3,chat_id=$4,lid=COALESCE($5,lid),phone=COALESCE($6,phone)
-      WHERE account_id=$1 AND id=ANY($2::bigint[]) ${batch ? "" : "RETURNING *"}`,
-    [this.accountId, batch ? id : [id], identity.customerId, identity.chatId, identity.lid, identity.phone]);
-    return row || null;
+    const ids = batch ? id : [id];
+    let linked;
+    if (identity.chatId) {
+      const {rows} = await client.query(`
+        UPDATE mek_whatsapp_messages SET customer_id=$3,chat_id=$4,lid=COALESCE($5,lid),phone=COALESCE($6,phone)
+        WHERE account_id=$1 AND id=ANY($2::bigint[]) ${batch ? "" : "RETURNING *"}`,
+      [this.accountId, ids, identity.customerId, identity.chatId, identity.lid, identity.phone]);
+      linked = rows[0];
+    }
+    const canPromoteLid = identity.customerId && identity.lid && identity.phone;
+    const match = canPromoteLid
+      ? `m.id=ANY($2::bigint[]) OR (m.customer_id=$3 AND m.remote_jid ~ '${lidAddress}'
+          AND (m.crm_conversation_id IS NULL OR m.crm_conversation_id NOT LIKE 'phone:%'))`
+      : "m.id=ANY($2::bigint[])";
+    const values = canPromoteLid ? [this.accountId, ids, identity.customerId] : [this.accountId, ids];
+    const assigned = await setSharedConversation(client, "$1", match, values, !batch);
+    return assigned.rows.find(row => row.id === id) || linked || null;
   }
 
   async markSent(requestId, whatsappMessageId, rawPayload = null, providerMessageId = null) {
@@ -373,7 +438,13 @@ export class MessageStore {
 
   async recordIdentityMapping(lid, pn) {
     if (parseIdentity(lid)?.kind !== "LID" || parseIdentity(pn)?.kind !== "PN") return null;
-    return this.identity.resolve({ remoteJid: lid, alternateJid: pn, createChat: false });
+    return this.identity.transaction(async client => {
+      const identity = await this.identity.resolve({ remoteJid: lid, alternateJid: pn, createChat: false }, client);
+      if (identity.customerId && identity.phone) await setSharedConversation(client, "$1", `m.customer_id=$2
+        AND m.remote_jid ~ '${lidAddress}' AND (m.crm_conversation_id IS NULL OR m.crm_conversation_id NOT LIKE 'phone:%')`,
+      [this.accountId, identity.customerId]);
+      return identity;
+    });
   }
 
   async hasRecentMessengerInbound(remoteJid, pageId) {

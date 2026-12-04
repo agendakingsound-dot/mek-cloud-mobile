@@ -87,6 +87,8 @@ test("caixa unificada preserva histórico por origem e pagina pelo horário do p
   assert.equal(newest.messages[0].media, undefined);
   assert.equal(tied.messages[0].media?.file_name, "origem.jpg");
   assert.equal(tied.messages[0].account_id, "wa-02");
+  assert.equal(tied.messages[0].received_by_account_id, "wa-02");
+  assert.equal(tied.messages[0].sent_by_account_id, null);
   assert.equal(tied.messages[0].timestamp, timestamp("123430"));
   assert.equal(tied.messages[0].session_id, "wa-02-retired");
   assert.equal(tied.messages[0].message_id, "shared-id");
@@ -123,4 +125,19 @@ test("caixa unificada preserva histórico por origem e pagina pelo horário do p
   assert.equal(mappedAlias.messages.length, 4);
   assert.ok(mappedAlias.messages.some(row => row.content === "WA-01"));
   assert.ok(mappedAlias.messages.every(row => row.content !== "WA-02"));
+
+  const reply = await secondary.reserveOutbound({
+    requestId: "permanent-inbox-reply", remoteJid: jid(samePhone), phone: samePhone,
+    content: "Resposta pela outra conta", messageId: "reply-provider-id",
+  });
+  const history = await getInboxConversation(pool, { accountIds, key });
+  assert.equal(history.conversation_id, key);
+  assert.ok(history.messages.every(message => message.conversation_id === key));
+  assert.equal(history.messages.length, 5);
+  const outbound = history.messages.find(message => message.id === reply.message.id);
+  assert.equal(outbound.sent_by_account_id, "wa-02");
+  assert.equal(outbound.received_by_account_id, null);
+  const stored = await pool.query(`SELECT DISTINCT crm_conversation_id FROM mek_whatsapp_messages
+    WHERE id=ANY($1::bigint[])`, [history.messages.map(message => message.id)]);
+  assert.deepEqual(stored.rows, [{ crm_conversation_id: key }]);
 });

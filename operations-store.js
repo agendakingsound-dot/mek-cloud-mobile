@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
+import { PHONE_PATTERN } from "./identity-resolver.js";
 import { conversationRows } from "./message-store.js";
 
 export const STAGES = ["NEW", "QUOTE", "BOOKED", "COMPLETED", "LOST"];
@@ -508,14 +509,15 @@ export class OperationsStore {
     }
     await client.query(`INSERT INTO mek_whatsapp_messages AS previous
       (account_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status,raw_payload,sent_at,delivered_at,read_at,
-       customer_id,chat_id,lid)
+       customer_id,chat_id,lid,crm_conversation_id)
       SELECT account_id,'OUTBOUND',phone || '@s.whatsapp.net',phone,'TEMPLATE','Modelo: ' || template_name,provider_id,
              CASE WHEN status='FAILED' THEN 'ERROR' ELSE status END,
              jsonb_build_object('channel','WHATSAPP_BUSINESS','templateName',template_name,'jobId',id::text),
              now(),CASE WHEN status IN ('DELIVERED','READ') THEN now() END,CASE WHEN status='READ' THEN now() END,
-             $3::bigint,$4::bigint,$5::text
+             $3::bigint,$4::bigint,$5::text,CASE WHEN phone ~ '${PHONE_PATTERN}' THEN 'phone:' || phone END
       FROM mek_ops_jobs WHERE id=$1 AND account_id=$2 AND provider_id IS NOT NULL
       ON CONFLICT (account_id,whatsapp_message_id) DO UPDATE SET status=EXCLUDED.status,updated_at=now(),
+        crm_conversation_id=COALESCE(previous.crm_conversation_id,EXCLUDED.crm_conversation_id),
         delivered_at=COALESCE(previous.delivered_at,EXCLUDED.delivered_at),
         read_at=COALESCE(previous.read_at,EXCLUDED.read_at),
         customer_id=COALESCE(previous.customer_id,EXCLUDED.customer_id),chat_id=COALESCE(previous.chat_id,EXCLUDED.chat_id)
