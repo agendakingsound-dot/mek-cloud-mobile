@@ -18,6 +18,15 @@ const eventNames = {
 const triggers = { EVENT: "Evento do ERP, CRM ou WhatsApp", KEYWORD: "Palavra-chave recebida", BIRTHDAY: "Aniversário do cliente no ERP", DATE: "Data específica", RECURRING: "Recorrência" };
 const crmCustomerId = /^crm:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const recurrence = { DAILY: "Diária", WEEKLY: "Semanal", MONTHLY: "Mensal", ANNUAL: "Anual" };
+const keywordRepetitions = {
+  ALWAYS: "Responder sempre",
+  ONCE: "Uma vez por cliente",
+  COOLDOWN: "Respeitar intervalo entre respostas",
+  CONVERSATION: "Uma vez por atendimento",
+  INACTIVITY: "Após um período de inatividade",
+};
+const intervalUnits = { 1: "Minutos", 60: "Horas", 1440: "Dias" };
+const maxKeywordInterval = 525600;
 const segments = { ALL: "Todos", CUSTOMER: "Clientes", LEAD: "Leads", RECURRING: "Clientes recorrentes", BIRTHDAY: "Aniversariantes" };
 const comparisons = { EQ: "Igual a", NE: "Diferente de", GT: "Maior que", GTE: "Maior ou igual", LT: "Menor que", LTE: "Menor ou igual", CONTAINS: "Contém", EXISTS: "Existe" };
 const actions = {
@@ -88,6 +97,19 @@ function group(label) {
 function show(wrapper, visible) {
   wrapper.hidden = !visible;
   for (const control of wrapper.querySelectorAll("input, textarea, select")) control.disabled = !visible;
+}
+
+function savedKeywordRepetition(rule) {
+  return rule.trigger?.repetition || { mode: rule.singleExecution === false ? "ALWAYS" : "ONCE" };
+}
+
+function keywordUsesInterval(mode) {
+  return mode === "COOLDOWN" || mode === "INACTIVITY";
+}
+
+function keywordIntervalUnit(minutes) {
+  if (minutes && minutes % 1440 === 0) return 1440;
+  return minutes && minutes % 60 === 0 ? 60 : 1;
 }
 
 function note(element, copy = "", tone = "") {
@@ -255,6 +277,7 @@ function actionEditor(items, availableLabels, availableRules) {
       const currentAction = selectedType();
       const sending = currentAction === "SEND_WHATSAPP";
       show(fields.type, !response());
+      fields.minutes.firstElementChild.textContent = response() ? "Atraso da resposta em minutos" : "Intervalo em minutos";
       show(fields.minutes, mode.value !== "AT_DATE");
       show(fields.dateField, ["BEFORE_DATE", "AFTER_DATE"].includes(mode.value));
       show(fields.at, mode.value === "AT_DATE");
@@ -328,9 +351,18 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
   const matchMode = select({ CONTAINS: "Contém a palavra ou expressão", EXACT: "Mensagem exatamente igual" }, rule.trigger?.matchMode || "CONTAINS");
   const foldAccents = check("Ignorar acentos", rule.trigger?.foldAccents ?? true);
   const accountScope = select({ ACCOUNT: "Esta conta", ALL: "Todas as contas" }, rule.trigger?.accountScope || "ACCOUNT");
+  const savedRepeat = savedKeywordRepetition(rule);
+  const keywordMode = select(keywordRepetitions, savedRepeat.mode);
+  const savedUnit = keywordIntervalUnit(savedRepeat.intervalMinutes);
+  const unit = select(intervalUnits, String(savedUnit));
+  const interval = input("number", savedRepeat.intervalMinutes ? savedRepeat.intervalMinutes / savedUnit : "",
+    { min: 1, step: 1, required: true });
+  const intervalField = pair(field("Intervalo da regra", interval), field("Unidade do intervalo", unit));
+  const repeatHelp = node("p", null, "form-help");
   const keywordFields = node("div", null, "ops-automation-fields");
   keywordFields.append(field("Palavras-chave e sinônimos", keywords, "Escreva uma palavra ou expressão por linha. Até 50 expressões de 160 caracteres."),
-    pair(field("Correspondência", matchMode), field("Contas que podem acionar a regra", accountScope)), foldAccents.wrapper);
+    pair(field("Correspondência", matchMode), field("Contas que podem acionar a regra", accountScope)), foldAccents.wrapper,
+    field("Repetição", keywordMode), intervalField, repeatHelp);
   const readKeywords = () => [...new Set(keywords.value.split(/\r?\n/).map(word => word.trim()).filter(Boolean))];
   function validateKeywords() {
     const entries = readKeywords();
@@ -360,6 +392,18 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
 
   const editor = actionEditor(rule.actions, labels, availableRules);
 
+  function syncKeywordRepetition() {
+    const mode = keywordMode.value;
+    show(intervalField, trigger.value === "KEYWORD" && keywordUsesInterval(mode));
+    interval.max = Math.floor(maxKeywordInterval / Number(unit.value));
+    const help = {
+      COOLDOWN: "Conte a partir do último disparo desta regra.",
+      CONVERSATION: "Um novo atendimento começa após 24 horas sem mensagem do cliente.",
+      INACTIVITY: "Um período sem mensagens do cliente ou da equipe libera o próximo disparo.",
+    };
+    note(repeatHelp, help[mode]);
+  }
+
   function syncTrigger() {
     const isKeyword = trigger.value === "KEYWORD";
     show(eventField, trigger.value === "EVENT");
@@ -369,14 +413,17 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
     show(recurrenceField, trigger.value === "RECURRING");
     show(birthdayField, trigger.value === "BIRTHDAY");
     show(officeFields, trigger.value === "EVENT" && eventType.value === "WHATSAPP_OUTSIDE_HOURS");
-    singleExecution.wrapper.lastElementChild.textContent = isKeyword ? "Responder apenas uma vez por cliente" : "Execução única por evento";
+    show(singleExecution.wrapper, !isKeyword);
     validateKeywords();
+    syncKeywordRepetition();
     editor.setKeywordMode(isKeyword);
   }
 
   trigger.addEventListener("change", syncTrigger);
   eventType.addEventListener("change", syncTrigger);
   keywords.addEventListener("input", validateKeywords);
+  keywordMode.addEventListener("change", syncKeywordRepetition);
+  unit.addEventListener("change", syncKeywordRepetition);
   syncTrigger();
   const conditions = conditionEditor(rule.conditions?.items, rule.conditions?.operator);
   const promotion = promotionEditor(rule.promotion);
@@ -385,11 +432,15 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
     content, name,
     read() {
       const type = trigger.value;
+      const isKeyword = type === "KEYWORD";
       const selectedTrigger = { type };
       if (type === "EVENT") selectedTrigger.eventType = eventType.value;
-      if (type === "KEYWORD") Object.assign(selectedTrigger, {
+      if (isKeyword) Object.assign(selectedTrigger, {
         keywords: readKeywords(), matchMode: matchMode.value,
         foldAccents: foldAccents.control.checked, accountScope: accountScope.value,
+        repetition: { mode: keywordMode.value, ...(keywordUsesInterval(keywordMode.value) && {
+          intervalMinutes: Number(interval.value) * Number(unit.value),
+        }) },
       });
       const selectedSchedule = {
         time: time.value,
@@ -404,7 +455,8 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
         trigger: selectedTrigger,
         conditions: conditions.read(), audience: { segment: audience.value }, schedule: selectedSchedule,
         priority: Number(priority.value), validFrom: iso(from), validTo: iso(to),
-        singleExecution: singleExecution.control.checked, actions: editor.read(), promotion: promotion.read(),
+        singleExecution: isKeyword ? keywordMode.value !== "ALWAYS" : singleExecution.control.checked,
+        actions: editor.read(), promotion: promotion.read(),
       };
     },
   };
@@ -413,7 +465,11 @@ function ruleEditor(rule, eventTypes, accountName, labels, availableRules) {
 function triggerTitle(rule, events) {
   const { trigger = {}, schedule = {} } = rule;
   if (trigger.type === "EVENT") return events[trigger.eventType] || trigger.eventType || triggers.EVENT;
-  if (trigger.type === "KEYWORD") return [triggers.KEYWORD, trigger.accountScope === "ALL" ? "Todas as contas" : "Esta conta"].join(" · ");
+  if (trigger.type === "KEYWORD") {
+    const { mode, intervalMinutes } = savedKeywordRepetition(rule);
+    return [triggers.KEYWORD, trigger.accountScope === "ALL" ? "Todas as contas" : "Esta conta",
+      keywordRepetitions[mode], intervalMinutes ? intervalMinutes + " min" : null].filter(Boolean).join(" · ");
+  }
   if (trigger.type === "BIRTHDAY") {
     const priorDays = -(schedule.offsetMinutes || 0) / 1440;
     return priorDays > 0

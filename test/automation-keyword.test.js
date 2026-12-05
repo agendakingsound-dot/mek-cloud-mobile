@@ -41,14 +41,12 @@ test("palavras-chave respeitam acentos, espaços, caixa e o tipo de correspondê
 });
 
 const databaseUrl = process.env.MEK_TEST_DATABASE_URL;
-test("mensagem nativa aplica prioridade e escopo, guarda identidade canônica e ignora replays", {
-  skip: !databaseUrl && "MEK_TEST_DATABASE_URL não definida", timeout: 25000,
-}, async t => {
+async function keywordFixture(t) {
   const schema = "mek_keyword_test_" + randomUUID().replaceAll("-", "");
   const scoped = new URL(databaseUrl);
   scoped.searchParams.set("options", "-c search_path=" + schema);
   const admin = new pg.Pool({ connectionString: databaseUrl });
-  const pool = new pg.Pool({ connectionString: scoped.href });
+  let pool = new pg.Pool({ connectionString: scoped.href });
   t.after(async () => {
     await pool.end();
     await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
@@ -59,7 +57,18 @@ test("mensagem nativa aplica prioridade e escopo, guarda identidade canônica e 
   for (const id of ["wa-02", "wa-03"]) {
     await pool.query("INSERT INTO mek_accounts(id,name,session_id,lock_key) VALUES ($1,$1,$2,$2)", [id, id + "-session"]);
   }
+  return { pool, async reopen() {
+    await pool.end();
+    pool = new pg.Pool({ connectionString: scoped.href });
+    await ensureSchema(pool);
+    return pool;
+  } };
+}
 
+test("mensagem nativa aplica prioridade e escopo, guarda identidade canônica e ignora replays", {
+  skip: !databaseUrl && "MEK_TEST_DATABASE_URL não definida", timeout: 25000,
+}, async t => {
+  const { pool } = await keywordFixture(t);
   const first = new AutomationStore(pool, "primary");
   const second = new AutomationStore(pool, "wa-02");
   const third = new AutomationStore(pool, "wa-03");
@@ -143,4 +152,171 @@ test("mensagem nativa aplica prioridade e escopo, guarda identidade canônica e 
   assert.equal(evidence.rows.filter(row => row.claimed).length, 3);
   assert.equal(evidence.rows.filter(row => !row.claimed).length, 2);
   assert.equal(evidence.rows.filter(row => row.reset).length, 1);
+});
+
+test("repetição de palavra-chave valida as cinco políticas e mantém as regras legadas", () => {
+  assert.equal(config().trigger.repetition.mode, "ONCE");
+  assert.equal(config({ singleExecution: true }).trigger.repetition.mode, "ONCE");
+  assert.equal(config({ singleExecution: false }).trigger.repetition.mode, "ALWAYS");
+  for (const mode of ["ALWAYS", "ONCE", "CONVERSATION"]) {
+    const rule = config({ trigger: { repetition: { mode } } });
+    assert.equal(rule.trigger.repetition.mode, mode);
+    assert.equal(rule.singleExecution, mode !== "ALWAYS");
+  }
+  for (const mode of ["COOLDOWN", "INACTIVITY"]) {
+    for (const intervalMinutes of [1, 525600]) {
+      assert.deepEqual(config({ trigger: { repetition: { mode, intervalMinutes } } }).trigger.repetition,
+        { mode, intervalMinutes });
+    }
+    for (const intervalMinutes of [undefined, 0, -1, 1.5, "60", 525601]) {
+      assert.throws(() => config({ trigger: { repetition: { mode, intervalMinutes } } }), { code: "INVALID_AUTOMATION" });
+    }
+  }
+  assert.throws(() => config({ trigger: { repetition: { mode: "SEM_LIMITE_INVALIDO" } } }), { code: "INVALID_AUTOMATION" });
+});
+
+test("políticas de repetição usam o histórico persistido em vez de depender da sessão do worker", {
+  skip: !databaseUrl && "MEK_TEST_DATABASE_URL não definida", timeout: 25000,
+}, async t => {
+  const fixture = await keywordFixture(t);
+  let { pool } = fixture;
+  const first = "primary";
+  const second = "wa-02";
+  const anchor = Date.now() - 60000;
+  const minutesAgo = minutes => new Date(anchor - minutes * 60000);
+  const store = account => new AutomationStore(pool, account);
+  const messages = account => new MessageStore(pool, { accountId: account, sessionId: account + "-session" });
+  const history = async rule => (await store(first).listHistory({ ruleId: rule.id })).jobs;
+  const keyword = (name, mode, intervalMinutes, accountScope = "ALL") => store(first).createRule(config({
+    name, actions: [{ type: "LOG_ACTIVITY", title: name }],
+    trigger: { keywords: [name], matchMode: "EXACT", accountScope, repetition: { mode, intervalMinutes } },
+  }));
+  const native = (account, phone, id, content, age, direction = "INBOUND") => messages(account).recordInbound({
+    whatsappMessageId: id, remoteJid: phone + "@s.whatsapp.net", messageType: "TEXT",
+    occurredAt: minutesAgo(age), content, direction,
+  });
+  const process = async (record, attempt = "original") => {
+    const automation = store(record.account_id);
+    await automation.ingestEvent({
+      id: `repetition:${record.id}:${attempt}`, type: "WHATSAPP_MESSAGE_RECEIVED",
+      timestamp: record.received_at.toISOString(), metadata: { whatsappMessageRowId: record.id },
+    });
+    return (await automation.processEvents(() => [], { limit: 1 })).queued;
+  };
+  const crmId = async row => {
+    const { rows: [contact] } = await pool.query("SELECT id FROM mek_crm_identity_directory WHERE identity_key=$1", [row.crm_conversation_id]);
+    return contact.id;
+  };
+
+  await t.test("sempre aceita mensagens novas nas duas contas e mantém deduplicação após reset", async () => {
+    const phone = "12025550201";
+    const rule = await keyword("sempre", "ALWAYS");
+    const a = await native(first, phone, "always-first", "sempre", 10);
+    const b = await native(second, phone, "always-second", "sempre", 9);
+    assert.equal(await process(a), 1);
+    assert.equal(await process(b), 1);
+    await store(first).resetKeyword(rule.id, await crmId(a));
+    assert.equal(await process(a, "replay-after-reset"), 0);
+    assert.equal(await process(await native(second, phone, "always-next", "sempre", 8)), 1);
+    assert.equal((await history(rule)).length, 3);
+  });
+
+  await t.test("uma vez usa a identidade global e permite nova mensagem após reset", async () => {
+    const phone = "12025550202";
+    const rule = await keyword("uma vez", "ONCE");
+    const a = await native(first, phone, "once-first", "uma vez", 10);
+    const b = await native(second, phone, "once-second", "uma vez", 9);
+    assert.equal(await process(a), 1);
+    assert.equal(await process(b), 0);
+    assert.equal(await store(first).resetKeyword(rule.id, await crmId(a)), 1);
+    assert.equal(await process(b, "replay-after-reset"), 0);
+    assert.equal(await process(await native(second, phone, "once-next", "uma vez", 8)), 1);
+    assert.equal((await history(rule)).length, 2);
+  });
+
+  await t.test("regras salvas antes do novo campo preservam a repetição antiga", async () => {
+    for (const singleExecution of [undefined, false]) {
+      const name = singleExecution === false ? "legado sempre" : "legado único";
+      const legacy = config({ name, trigger: { keywords: [name], matchMode: "EXACT" }, singleExecution });
+      delete legacy.trigger.repetition;
+      legacy.singleExecution = singleExecution;
+      const rule = await store(first).createRule(legacy);
+      const phone = singleExecution === false ? "12025550207" : "12025550206";
+      assert.equal(await process(await native(first, phone, name + "-first", name, 5)), 1);
+      const subsequent = singleExecution === false ? 1 : 0;
+      assert.equal(await process(await native(first, phone, name + "-same", name, 3)), subsequent);
+      assert.equal((await history(rule)).length, 1 + subsequent);
+    }
+  });
+
+  await t.test("intervalo usa o relógio do servidor e sobrevive à reconexão ao banco", async () => {
+    const phone = "12025550203";
+    const rule = await keyword("intervalo", "COOLDOWN", 1440);
+    const a = await native(first, phone, "cooldown-first", "intervalo", 180);
+    assert.equal(await process(a), 1);
+    pool = await fixture.reopen();
+
+    const ageClaim = minutes => pool.query(`UPDATE mek_automation_keyword_runs
+      SET created_at=statement_timestamp()-make_interval(mins => $3)
+      WHERE account_id=$1 AND rule_id=$2 AND claimed`, [first, rule.id, minutes]);
+    await ageClaim(1439);
+    const early = await native(second, phone, "cooldown-early", "intervalo", 60);
+    assert.equal(await process(early), 0);
+    await ageClaim(1440);
+    assert.equal(await process(await native(second, phone, "cooldown-passed", "intervalo", 50)), 1);
+    assert.equal(await process(early, "replay-after-window"), 0);
+
+    assert.ok(await store(first).resetKeyword(rule.id, await crmId(a)));
+    assert.equal(await process(a, "replay-after-reset"), 0);
+    assert.equal(await process(await native(first, phone, "cooldown-reset", "intervalo", 40)), 1);
+    assert.equal((await history(rule)).length, 3);
+  });
+
+  await t.test("atendimento considera mensagens sem palavra-chave no início e no meio do ciclo", async () => {
+    const phone = "12025550204";
+    const rule = await keyword("atendimento", "CONVERSATION");
+    const a = await native(first, phone, "conversation-first", "atendimento", 6000);
+    assert.equal(await process(a), 1);
+    await native(second, phone, "conversation-silent-1", "Boa tarde", 4650);
+    await native(first, phone, "conversation-silent-2", "Pode continuar", 3500);
+    const ongoing = await native(second, phone, "conversation-ongoing", "atendimento", 3000);
+    assert.equal(await process(ongoing), 0);
+
+    await native(first, phone, "conversation-silent-new", "Olá de novo", 1500);
+    const newConversation = await native(second, phone, "conversation-new", "atendimento", 1490);
+    assert.equal(await process(newConversation), 1);
+    const repeated = await native(first, phone, "conversation-repeated", "atendimento", 1400);
+    assert.equal(await process(repeated), 0);
+
+    assert.ok(await store(first).resetKeyword(rule.id, await crmId(a)));
+    assert.equal(await process(repeated, "replay-after-reset"), 0);
+    assert.equal(await process(await native(second, phone, "conversation-reset", "atendimento", 1390)), 1);
+    assert.equal((await history(rule)).length, 3);
+  });
+
+  await t.test("inatividade considera saída real de outra conta e ignora envio pendente", async () => {
+    const phone = "12025550205";
+    const rule = await keyword("retorno", "INACTIVITY", 60, "ACCOUNT");
+    const a = await native(first, phone, "inactive-first", "retorno", 240);
+    assert.equal(await process(a), 1);
+    await native(second, phone, "inactive-native-send", "Podemos ajudar?", 190, "OUTBOUND");
+    const ongoing = await native(first, phone, "inactive-still-active", "retorno", 165);
+    assert.equal(await process(ongoing), 0);
+
+    const pending = await messages(second).reserveOutbound({
+      remoteJid: phone + "@s.whatsapp.net", phone, requestId: "inactive-pending", messageId: "inactive-unsent",
+      content: "Envio em espera",
+    });
+    await pool.query("UPDATE mek_whatsapp_messages SET created_at=$1,updated_at=$1 WHERE id=$2", [minutesAgo(130), pending.message.id]);
+    await native(second, phone, "inactive-silent-new", "Voltei", 95);
+    const wrongAccount = await native(second, phone, "inactive-wrong-account", "retorno", 90);
+    assert.equal(await process(wrongAccount), 0);
+    const newCycle = await native(first, phone, "inactive-new-cycle", "retorno", 85);
+    assert.equal(await process(newCycle), 1);
+
+    assert.ok(await store(first).resetKeyword(rule.id, await crmId(a)));
+    assert.equal(await process(ongoing, "replay-after-reset"), 0);
+    assert.equal(await process(await native(first, phone, "inactive-reset", "retorno", 80)), 1);
+    assert.equal((await history(rule)).length, 3);
+  });
 });

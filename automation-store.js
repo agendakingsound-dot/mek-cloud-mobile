@@ -31,11 +31,45 @@ function lockKeywordCustomer(client, accountId, ruleId, crmId) {
 
 // An earlier account-scoped LID follows the saved source message after verified PN refinement.
 const currentKeywordRuns = `
-  SELECT runs.source_account_id,runs.provider_message_id FROM ${keywordRunsTable} runs
+  SELECT runs.source_account_id,runs.provider_message_id,runs.created_at,source.received_at
+  FROM ${keywordRunsTable} runs
   JOIN mek_whatsapp_messages source ON (source.account_id,source.id)=(runs.source_account_id,runs.source_message_id)
   LEFT JOIN mek_crm_identity_directory canonical ON canonical.identity_key=source.crm_conversation_id
   WHERE runs.account_id=$1 AND runs.rule_id=$2 AND runs.claimed AND runs.reset_at IS NULL
     AND COALESCE(canonical.id,runs.crm_customer_id)=$3`;
+
+async function keywordConsumed(client, rule, message) {
+  const { mode, intervalMinutes } = rule.trigger.repetition ?? { mode: rule.singleExecution === false ? "ALWAYS" : "ONCE" };
+  if (mode === "ALWAYS") return false;
+  const customer = [rule.accountId, rule.id, message.crm_id];
+  if (mode === "ONCE") return (await client.query(`${currentKeywordRuns} LIMIT 1`, customer)).rowCount > 0;
+  if (mode === "COOLDOWN") {
+    const { rowCount } = await client.query(`${currentKeywordRuns}
+      AND runs.created_at > statement_timestamp()-make_interval(mins => $4) LIMIT 1`, [...customer, intervalMinutes]);
+    return rowCount > 0;
+  }
+
+  // Any quiet gap since the last run rearms the rule, even if the next message was not a match.
+  const { rows: [state] } = await client.query(`
+    WITH previous AS (
+      SELECT max(received_at) AS last_at FROM (${currentKeywordRuns}) runs
+    ), activity AS (
+      SELECT COALESCE(m.received_at,m.sent_at) AS occurred_at
+      FROM mek_whatsapp_messages m CROSS JOIN previous
+      WHERE m.crm_conversation_id=$4 AND COALESCE(m.received_at,m.sent_at)>previous.last_at
+        AND COALESCE(m.received_at,m.sent_at)<$5 AND ($6 OR m.direction='INBOUND')
+      UNION ALL SELECT $5::timestamptz
+    ), gaps AS (
+      SELECT occurred_at-lag(occurred_at,1,last_at) OVER (ORDER BY occurred_at) AS quiet
+      FROM activity CROSS JOIN previous
+    )
+    SELECT last_at IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM gaps WHERE quiet>=make_interval(mins => $7)
+    ) AS consumed FROM previous`,
+  [...customer, message.crm_conversation_id, message.received_at.toISOString(), mode === "INACTIVITY",
+    mode === "CONVERSATION" ? 1440 : intervalMinutes]);
+  return state.consumed;
+}
 
 export async function ensureAutomationSchema(pool) {
   const client = await pool.connect();
@@ -123,6 +157,9 @@ export async function ensureAutomationSchema(pool) {
       );
       CREATE INDEX IF NOT EXISTS mek_automation_keyword_once
         ON ${keywordRunsTable}(account_id,rule_id,crm_customer_id) WHERE claimed AND reset_at IS NULL;
+      CREATE INDEX IF NOT EXISTS mek_automation_keyword_activity
+        ON mek_whatsapp_messages(crm_conversation_id,(COALESCE(received_at,sent_at)))
+        WHERE crm_conversation_id IS NOT NULL;
       CREATE TABLE IF NOT EXISTS mek_automation_promotion_uses (
         account_id text NOT NULL,
         rule_id uuid NOT NULL,
@@ -324,7 +361,7 @@ export class AutomationStore {
     // Keep the canonical identity stable while processing this account's observed message.
     await new IdentityResolver(this.pool, this.accountId).lock(client);
     const { rows: [message] } = await client.query(`
-      SELECT m.remote_jid,m.session_id,m.whatsapp_message_id,m.customer_id,m.chat_id,m.received_at,
+      SELECT m.remote_jid,m.session_id,m.whatsapp_message_id,m.customer_id,m.chat_id,m.received_at,m.crm_conversation_id,
         CASE WHEN m.message_type='TEXT' THEN m.content
              WHEN m.message_type IN ('IMAGE','VIDEO','DOCUMENT') THEN m.message_details->>'caption' END AS content,
         directory.id AS crm_id,substring(directory.identity_key FROM '^phone:([1-9][0-9]{9,14})$') AS verified_phone,
@@ -363,13 +400,12 @@ export class AutomationStore {
       if (!tasks.length) continue;
 
       await lockKeywordCustomer(client, candidate.accountId, candidate.id, message.crm_id);
-      const consumed = candidate.singleExecution && (await client.query(`${currentKeywordRuns} LIMIT 1`,
-        [candidate.accountId, candidate.id, message.crm_id])).rowCount > 0;
+      const consumed = await keywordConsumed(client, candidate, message);
       // Retain suppressed matches so a reset only applies to genuinely new inbound messages.
       const { rowCount } = await client.query(`
         INSERT INTO ${keywordRunsTable}
-          (account_id,rule_id,crm_customer_id,source_account_id,source_message_id,provider_message_id,claimed)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
+          (account_id,rule_id,crm_customer_id,source_account_id,source_message_id,provider_message_id,claimed,created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,statement_timestamp()) ON CONFLICT DO NOTHING`,
       [candidate.accountId, candidate.id, message.crm_id, this.accountId, rowId, message.whatsapp_message_id, !consumed]);
       if (!rowCount || consumed) return 0;
       await client.query(`

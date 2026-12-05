@@ -180,7 +180,17 @@ function keywordText(input, foldAccents) {
   return foldAccents ? normalized.replace(/\p{M}/gu, "") : normalized;
 }
 
-function normalizeKeywordTrigger(input) {
+function normalizeKeywordRepetition(input, singleExecution) {
+  if (input === undefined) return { mode: singleExecution === false ? "ALWAYS" : "ONCE" };
+  if (!object(input)) invalid("repetição");
+  const mode = choice(input.mode, ["ALWAYS", "ONCE", "COOLDOWN", "CONVERSATION", "INACTIVITY"], "repetição");
+  if (mode === "COOLDOWN" || mode === "INACTIVITY") {
+    return { mode, intervalMinutes: integer(input.intervalMinutes, 1, maxDelay, "intervalo da regra") };
+  }
+  return { mode };
+}
+
+function normalizeKeywordTrigger(input, singleExecution) {
   const { foldAccents = true, matchMode = "CONTAINS", accountScope = "ACCOUNT" } = input;
   if (typeof foldAccents !== "boolean" || !Array.isArray(input.keywords) ||
       !input.keywords.length || input.keywords.length > 50) invalid("palavras-chave");
@@ -193,7 +203,8 @@ function normalizeKeywordTrigger(input) {
   }
   return { type: "KEYWORD", keywords: [...keywords.values()], foldAccents,
     matchMode: choice(matchMode, ["CONTAINS", "EXACT"], "modo de correspondência"),
-    accountScope: choice(accountScope, ["ACCOUNT", "ALL"], "escopo") };
+    accountScope: choice(accountScope, ["ACCOUNT", "ALL"], "escopo"),
+    repetition: normalizeKeywordRepetition(input.repetition, singleExecution) };
 }
 
 export function matchesKeyword(trigger, content) {
@@ -209,7 +220,7 @@ export function matchesKeyword(trigger, content) {
 export function normalizeRule(input) {
   if (!object(input) || !object(input.trigger) || !Array.isArray(input.actions) || !input.actions.length || input.actions.length > 20) invalid("gatilho e ações");
   const type = choice(input.trigger.type, TYPES, "gatilho");
-  const trigger = type === "KEYWORD" ? normalizeKeywordTrigger(input.trigger)
+  const trigger = type === "KEYWORD" ? normalizeKeywordTrigger(input.trigger, input.singleExecution)
     : { type, eventType: type === "EVENT" ? choice(input.trigger.eventType, EVENT_TYPES, "evento") : null };
   const schedule = input.schedule ?? {};
   const audience = input.audience ?? {};
@@ -250,7 +261,8 @@ export function normalizeRule(input) {
     enabled: input.enabled === true, conditions: normalizeConditions(input.conditions), actions,
     audience: { segment: choice(audience.segment ?? "ALL", SEGMENTS, "público") },
     priority: integer(input.priority ?? 0, 0, 100, "prioridade"), validFrom, validTo,
-    singleExecution: input.singleExecution !== false, promotion,
+    singleExecution: type === "KEYWORD" ? trigger.repetition.mode !== "ALWAYS" : input.singleExecution !== false,
+    promotion,
     schedule: { date: date(schedule.date, "data", type === "DATE" || (type === "RECURRING" && recurrence !== "DAILY")),
       time, recurrence, offsetMinutes: integer(schedule.offsetMinutes ?? 0, -maxDelay, maxDelay, "antecedência"),
       startHour, endHour, officeStartHour, officeEndHour },
