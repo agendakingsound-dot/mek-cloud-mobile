@@ -99,7 +99,10 @@
             <h2 id="campaign-title">Campanhas</h2>
             <p>Escolha um público autorizado e acompanhe cada mensagem na fila.</p>
           </div>
-          <button id="ops-campaign-new" class="button button-primary" type="button">Nova campanha</button>
+          <div class="ops-button-group">
+            <button id="ops-campaign-new" class="button button-secondary" type="button">Nova campanha</button>
+            <button id="ops-bulk-new" class="button button-primary" type="button">Campanha em massa</button>
+          </div>
         </div>
         <div class="ops-split">
           <article class="ops-card ops-index">
@@ -120,10 +123,27 @@
                 </div>
                 <span class="ops-badge" id="ops-campaign-state"></span>
               </div>
+              <div id="ops-bulk-preview" hidden>
+                <h4 id="ops-bulk-preview-title" class="ops-queue-heading">Prévia do público</h4>
+                <dl id="ops-bulk-counts" class="ops-queue-counts"></dl>
+              </div>
               <dl id="ops-campaign-counts" class="ops-queue-counts" hidden></dl>
+              <div id="ops-bulk-schedule-field" class="field ops-bulk-detail-field" hidden>
+                <label for="ops-bulk-schedule">Agendar início</label>
+                <input id="ops-bulk-schedule" type="datetime-local" aria-describedby="ops-bulk-schedule-help">
+                <p class="form-help" id="ops-bulk-schedule-help">Use o horário local do dispositivo. Em branco, a fila começa após a confirmação.</p>
+              </div>
+              <div id="ops-bulk-test-field" class="field ops-bulk-detail-field" hidden>
+                <label for="ops-bulk-test-phone">Telefone para teste</label>
+                <input id="ops-bulk-test-phone" type="tel" inputmode="tel" maxlength="30" placeholder="+55 21 99999-9999" autocomplete="off">
+              </div>
               <div class="ops-toolbar">
                 <button id="ops-campaign-start" class="button button-primary" type="button" hidden>Iniciar campanha</button>
                 <button id="ops-campaign-pause" class="button button-secondary" type="button" hidden>Pausar campanha</button>
+                <button id="ops-bulk-test" class="button button-secondary" type="button" hidden>Enviar teste</button>
+                <button id="ops-bulk-retry" class="button button-secondary" type="button" hidden>Reprocessar falhas</button>
+                <button id="ops-bulk-cancel" class="button button-danger" type="button" hidden>Cancelar campanha</button>
+                <button id="ops-bulk-refresh" class="button button-quiet" type="button" hidden>Atualizar fila</button>
               </div>
               <p class="ops-note" id="ops-campaign-action-status" role="status" hidden></p>
               <h4 class="ops-queue-heading">Fila de mensagens</h4>
@@ -217,7 +237,7 @@
   <dialog class="ops-dialog" id="ops-campaign-dialog" aria-labelledby="ops-campaign-dialog-title">
     <form id="ops-campaign-form">
       <h2 id="ops-campaign-dialog-title">Nova campanha</h2>
-      <p class="ops-dialog-intro">O cadastro cria um rascunho. O disparo começa quando você iniciar a campanha.</p>
+      <p class="ops-dialog-intro" id="ops-campaign-form-intro">O cadastro cria um rascunho. O disparo começa quando você iniciar a campanha.</p>
       <div class="field">
         <label for="ops-campaign-form-name">Nome da campanha</label>
         <input id="ops-campaign-form-name" type="text" required maxlength="100" placeholder="Agenda de Setembro">
@@ -240,6 +260,51 @@
           <input id="ops-campaign-form-language" type="text" required maxlength="12" value="pt_BR" autocapitalize="none" spellcheck="false">
         </div>
       </div>
+      <fieldset id="ops-bulk-fields" class="ops-bulk-fields" hidden disabled>
+        <legend class="ops-visually-hidden">Opções da campanha em massa</legend>
+        <div class="field">
+          <label for="ops-bulk-sender">Conta remetente do WhatsApp Business</label>
+          <select id="ops-bulk-sender" required></select>
+        </div>
+        <div class="ops-form-pair">
+          <div class="field"><label for="ops-bulk-label">Etiqueta</label><select id="ops-bulk-label"></select></div>
+          <div class="field"><label for="ops-bulk-stage">Etapa do funil</label><select id="ops-bulk-stage"></select></div>
+        </div>
+        <div class="ops-form-pair">
+          <div class="field"><label for="ops-bulk-source">Origem</label><input id="ops-bulk-source" maxlength="120"></div>
+          <div class="field"><label for="ops-bulk-birthday">Mês de aniversário</label><select id="ops-bulk-birthday"></select></div>
+        </div>
+        <div class="ops-form-pair">
+          <div class="field"><label for="ops-bulk-from">Período a partir de</label><input id="ops-bulk-from" type="date"></div>
+          <div class="field"><label for="ops-bulk-to">Período até</label><input id="ops-bulk-to" type="date"></div>
+        </div>
+        <div class="ops-button-group">
+          <label class="ops-check"><input id="ops-bulk-reservation" type="checkbox"> Possui reserva</label>
+          <label class="ops-check"><input id="ops-bulk-quote" type="checkbox"> Possui orçamento</label>
+        </div>
+        <div class="field">
+          <label for="ops-bulk-phones">Lista de telefones</label>
+          <textarea id="ops-bulk-phones" rows="3" aria-describedby="ops-bulk-phones-help"></textarea>
+          <p id="ops-bulk-phones-help" class="form-help">Cole um número por linha para restringir o público. O disparo exige autorização registrada para cada contato.</p>
+        </div>
+        <div class="field">
+          <label for="ops-bulk-variables">Parâmetros do modelo</label>
+          <textarea id="ops-bulk-variables" rows="3" aria-describedby="ops-bulk-variables-help"></textarea>
+          <p id="ops-bulk-variables-help" class="form-help">Digite um valor por linha, na ordem do modelo. Use texto ou {{nome}}, {{data_evento}}, {{servico}} e {{cupom}}.</p>
+        </div>
+        <div class="ops-form-pair">
+          <div class="field">
+            <label for="ops-bulk-media-type">Mídia do cabeçalho</label>
+            <select id="ops-bulk-media-type">
+              <option value="">Sem mídia</option><option value="image">Imagem</option><option value="video">Vídeo</option><option value="document">Documento</option>
+            </select>
+          </div>
+          <div class="field" id="ops-bulk-media-field" hidden>
+            <label for="ops-bulk-media-id">ID da mídia na Meta</label>
+            <input id="ops-bulk-media-id" inputmode="numeric" maxlength="40" pattern="[0-9]{5,40}" autocomplete="off" disabled>
+          </div>
+        </div>
+      </fieldset>
       <p id="ops-campaign-form-status" class="ops-note" role="status" hidden></p>
       <div class="ops-dialog-actions">
         <button class="button button-secondary" type="button" data-close-dialog="ops-campaign-dialog">Cancelar</button>

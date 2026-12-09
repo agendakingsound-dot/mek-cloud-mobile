@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
 import { PHONE_PATTERN } from "./identity-resolver.js";
 import { conversationRows, ensureCrmIdentityKey } from "./message-store.js";
+import { isBulkSuppressed } from "./bulk-campaigns.js";
 
 export const STAGES = ["NEW", "QUOTE", "BOOKED", "COMPLETED", "LOST"];
 export const RULES = ["WELCOME", "FOLLOW_UP", "REMARKETING", "AFTER_SALES"];
@@ -12,15 +13,23 @@ const leadFields = `
   created_at AS "createdAt", last_inbound_at AS "lastInboundAt"`;
 const ruleFields = 'kind, enabled, template_name AS "templateName", language, delay_minutes AS "delayMinutes"';
 const campaignFields = `
-  c.id, c.name, c.audience, c.status, c.template_name AS "templateName", c.language,
+  c.id, c.name, c.audience, CASE WHEN c.cancelled_at IS NULL THEN c.status ELSE 'CANCELLED' END AS status,
+  c.template_name AS "templateName", c.language, c.bulk_config AS bulk, c.scheduled_at AS "scheduledAt",
+  c.bulk_preview AS "audienceReport",
   c.created_at AS "createdAt", c.started_at AS "startedAt",
   (SELECT COALESCE(jsonb_object_agg(t.status,t.total),'{}'::jsonb)
-   FROM (SELECT status, count(*)::int total FROM mek_ops_jobs
-         WHERE account_id=c.account_id AND campaign_id=c.id GROUP BY status) t) counts`;
+   FROM (SELECT COALESCE(bulk_outcome,status) AS status, count(*)::int total FROM mek_ops_jobs
+         WHERE account_id=c.account_id AND campaign_id=c.id AND NOT is_test GROUP BY COALESCE(bulk_outcome,status)) t) counts`;
 const jobFields = `
-  q.id, q.phone, q.status, q.error, q.attempts, q.rule_kind AS "ruleKind", q.campaign_id AS "campaignId",
+  q.id, q.phone, COALESCE(q.bulk_outcome,q.status) AS status, q.error, q.attempts,
+  q.rule_kind AS "ruleKind", q.campaign_id AS "campaignId", q.is_test AS "isTest",
+  q.sender_account_id AS "senderAccountId", q.bulk_payload AS "bulkPayload",
   q.template_name AS "templateName", q.language, q.provider_id AS "messageId", q.available_at AS "availableAt"`;
 const eligibleAudience = "marketing_opt_in AND ($1 = 'OPTED_IN' OR ($1 = 'PAST_CUSTOMERS' AND stage = 'COMPLETED'))";
+const dueJob = `
+  (c.status='RUNNING' OR (q.is_test AND c.status='DRAFT') OR (q.rule_kind IS NOT NULL AND
+   NOT EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$1 AND paused)))
+  AND (NOT $2::boolean OR q.bulk_payload IS NOT NULL)`;
 
 export class OperationsError extends Error {
   constructor(code, message, status = 409) {
@@ -155,6 +164,21 @@ export async function ensureOperationsSchema(pool) {
       channel text NOT NULL, destination_id text NOT NULL, last_event_at timestamptz NOT NULL,
       PRIMARY KEY (account_id,channel,destination_id)
     );
+    ALTER TABLE mek_ops_campaigns ADD COLUMN IF NOT EXISTS bulk_config jsonb,
+      ADD COLUMN IF NOT EXISTS bulk_preview jsonb, ADD COLUMN IF NOT EXISTS scheduled_at timestamptz,
+      ADD COLUMN IF NOT EXISTS cancelled_at timestamptz;
+    ALTER TABLE mek_ops_jobs ADD COLUMN IF NOT EXISTS bulk_payload jsonb,
+      ADD COLUMN IF NOT EXISTS sender_account_id text REFERENCES mek_accounts(id),
+      ADD COLUMN IF NOT EXISTS bulk_outcome text CHECK (bulk_outcome IN ('OPT_OUT','CANCELLED')),
+      ADD COLUMN IF NOT EXISTS is_test boolean NOT NULL DEFAULT false;
+    ALTER TABLE mek_ops_opt_outs ADD COLUMN IF NOT EXISTS phone text;
+    UPDATE mek_ops_opt_outs o SET phone=substring(m.crm_conversation_id FROM '^phone:([1-9][0-9]{9,14})$')
+    FROM mek_whatsapp_messages m
+    WHERE o.phone IS NULL AND (o.account_id,o.message_id)=(m.account_id,m.whatsapp_message_id)
+      AND m.crm_conversation_id ~ '^phone:[1-9][0-9]{9,14}$';
+    CREATE INDEX IF NOT EXISTS mek_ops_opt_outs_phone ON mek_ops_opt_outs(phone) WHERE phone IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS mek_ops_jobs_sender_receipt ON mek_ops_jobs(sender_account_id,provider_id)
+      WHERE sender_account_id IS NOT NULL;
     INSERT INTO mek_ops_rules (account_id,kind,delay_minutes)
       SELECT a.id,defaults.kind,defaults.delay FROM mek_accounts a CROSS JOIN ${ruleDefaults} ON CONFLICT DO NOTHING;
     INSERT INTO mek_ops_worker (account_id,id,next_send_at)
@@ -297,10 +321,13 @@ export class OperationsStore {
         [this.accountId,phone,name,occurredAt]);
       if (optOut) {
         if (messageId) {
-          const {rowCount: first} = await client.query(
-            "INSERT INTO mek_ops_opt_outs (account_id,message_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [this.accountId,messageId]);
+          const {rowCount: first} = await client.query(`INSERT INTO mek_ops_opt_outs (account_id,message_id,phone)
+            VALUES ($1,$2,$3) ON CONFLICT (account_id,message_id) DO UPDATE SET phone=EXCLUDED.phone
+            WHERE mek_ops_opt_outs.phone IS NULL`, [this.accountId,messageId,phone]);
           if (!first) return;
         }
+        await client.query(`UPDATE mek_ops_jobs SET status='SKIPPED',bulk_outcome='OPT_OUT',
+          error='Contato cancelou os envios.',updated_at=now() WHERE phone=$1 AND status='PENDING' AND bulk_payload IS NOT NULL`,[phone]);
         const {rowCount} = await client.query(`UPDATE mek_ops_leads
           SET marketing_opt_in=false, consent_source=NULL, consent_at=NULL, updated_at=now()
           WHERE phone=$1 AND account_id=$3 AND (consent_at IS NULL OR consent_at <= $2::timestamptz)`,
@@ -352,10 +379,10 @@ export class OperationsStore {
     return rows[0] || null;
   }
 
-  async createCampaign({name,audience,templateName,language}) {
+  async createCampaign({name,audience,templateName,language,bulk=null}) {
     const id = randomUUID();
-    await this.pool.query("INSERT INTO mek_ops_campaigns (account_id,id,name,audience,template_name,language) VALUES ($1,$2,$3,$4,$5,$6)",
-      [this.accountId,id,name,audience,templateName,language]);
+    await this.pool.query("INSERT INTO mek_ops_campaigns (account_id,id,name,audience,template_name,language,bulk_config) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+      [this.accountId,id,name,audience,templateName,language,bulk && JSON.stringify(bulk)]);
     return this.getCampaign(id);
   }
 
@@ -393,17 +420,20 @@ export class OperationsStore {
     const {rows} = await this.pool.query(`SELECT ${jobFields} FROM mek_ops_jobs q
       WHERE q.campaign_id=$1 AND q.account_id=$4 AND ($2::bigint IS NULL OR q.id>$2) ORDER BY q.id LIMIT $3`,
     [id,before,limit+1,this.accountId]);
-    const jobs = rows.slice(0,limit);
+    const jobs = rows.slice(0,limit).map(({ bulkPayload, ...job }) => job);
     return {jobs,nextBefore:rows.length > limit ? jobs.at(-1).id : null};
   }
 
-  async claimJob() {
+  async claimJob({ bulkOnly = false } = {}) {
     return this.transaction(async client => {
       await client.query(`UPDATE mek_ops_jobs SET status='UNCERTAIN',error='A tentativa anterior terminou sem confirmação.',updated_at=now()
         WHERE account_id=$1 AND status='SENDING' AND updated_at < now() - interval '5 minutes'`, [this.accountId]);
-      await client.query(`UPDATE mek_ops_jobs q SET status='SKIPPED',error='Contato ou regra já não atende aos critérios do envio.',updated_at=now()
+      await client.query(`UPDATE mek_ops_jobs q SET status='SKIPPED',
+        bulk_outcome=CASE WHEN q.bulk_payload IS NOT NULL AND ${isBulkSuppressed("q.phone")} THEN 'OPT_OUT' ELSE q.bulk_outcome END,
+        error='Contato ou regra já não atende aos critérios do envio.',updated_at=now()
         FROM mek_ops_leads l WHERE q.account_id=$1 AND l.account_id=q.account_id AND l.phone=q.phone AND q.status='PENDING' AND (
           q.expires_at<=now()
+          OR (q.bulk_payload IS NOT NULL AND ${isBulkSuppressed("q.phone")})
           OR (q.rule_kind IS DISTINCT FROM 'WELCOME' AND NOT l.marketing_opt_in)
           OR (q.required_stage IS NOT NULL AND l.stage<>q.required_stage)
           OR (q.rule_kind IS NOT NULL AND NOT EXISTS (
@@ -412,26 +442,24 @@ export class OperationsStore {
         )`, [this.accountId]);
       await client.query(`UPDATE mek_ops_campaigns c SET status='COMPLETED' WHERE c.account_id=$1 AND status='RUNNING'
         AND NOT EXISTS (SELECT 1 FROM mek_ops_jobs q WHERE q.account_id=c.account_id AND q.campaign_id=c.id
-                        AND q.status IN ('PENDING','SENDING'))`, [this.accountId]);
+                        AND NOT q.is_test AND q.status IN ('PENDING','SENDING'))`, [this.accountId]);
       const {rowCount: permitted} = await client.query(
         `UPDATE mek_ops_worker SET next_send_at=now() + interval '3 seconds'
          WHERE id=1 AND account_id=$1 AND next_send_at<=now()
            AND EXISTS (SELECT 1 FROM mek_ops_jobs q LEFT JOIN mek_ops_campaigns c ON c.account_id=q.account_id AND c.id=q.campaign_id
              WHERE q.account_id=$1 AND q.status='PENDING' AND q.available_at<=now() AND
-               (c.status='RUNNING' OR (q.rule_kind IS NOT NULL AND
-                NOT EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$1 AND paused))))`,
-        [this.accountId]);
+               ${dueJob})`,
+        [this.accountId,bulkOnly]);
       if (!permitted) return null;
       const {rows: [job]} = await client.query(`
         WITH next AS (
           SELECT q.id FROM mek_ops_jobs q LEFT JOIN mek_ops_campaigns c ON c.account_id=q.account_id AND c.id=q.campaign_id
           WHERE q.account_id=$1 AND q.status='PENDING' AND q.available_at<=now()
-            AND (c.status='RUNNING' OR (q.rule_kind IS NOT NULL AND
-              NOT EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$1 AND paused)))
+            AND ${dueJob}
           ORDER BY q.available_at,q.id FOR UPDATE OF q SKIP LOCKED LIMIT 1
         )
         UPDATE mek_ops_jobs q SET status='SENDING',attempts=q.attempts+1,updated_at=now()
-        FROM next WHERE q.id=next.id AND q.account_id=$1 RETURNING ${jobFields}`, [this.accountId]);
+        FROM next WHERE q.id=next.id AND q.account_id=$1 RETURNING ${jobFields}`, [this.accountId,bulkOnly]);
       return job || null;
     });
   }
@@ -451,34 +479,64 @@ export class OperationsStore {
     return rowCount === 1;
   }
 
+  async assignBulkSender(job, senderAccountId) {
+    return this.transaction(async client => {
+      if (senderAccountId !== this.accountId) {
+        const { rowCount } = await client.query(`UPDATE mek_ops_worker SET next_send_at=now()+interval '3 seconds'
+          WHERE id=1 AND account_id=$1 AND next_send_at<=now()`,[senderAccountId]);
+        if (!rowCount) return "WAIT";
+      }
+      const {rowCount} = await client.query(`UPDATE mek_ops_jobs q SET sender_account_id=$3
+        FROM mek_ops_leads l,mek_ops_campaigns c
+        WHERE q.id=$1 AND q.account_id=$2 AND q.status='SENDING' AND q.bulk_payload IS NOT NULL
+          AND (q.account_id,q.phone)=(l.account_id,l.phone) AND l.marketing_opt_in
+          AND (q.account_id,q.campaign_id)=(c.account_id,c.id)
+          AND (c.status='RUNNING' OR (q.is_test AND c.status='DRAFT'))
+          AND NOT ${isBulkSuppressed("q.phone")}`,[job.id,this.accountId,senderAccountId]);
+      return rowCount === 1 ? "READY" : "INELIGIBLE";
+    });
+  }
+
   async deferOrSkipJob(id) {
     await this.pool.query(`
       WITH decision AS (
         SELECT q.id, (COALESCE(c.status='PAUSED' AND l.marketing_opt_in
           AND (q.required_stage IS NULL OR l.stage=q.required_stage),false) OR
-          (q.rule_kind IS NOT NULL AND EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$2 AND paused))) defer
+          (q.rule_kind IS NOT NULL AND EXISTS (SELECT 1 FROM mek_automation_control WHERE account_id=$2 AND paused))) defer,
+          q.bulk_payload IS NOT NULL AND ${isBulkSuppressed("q.phone")} AS opt_out,c.cancelled_at IS NOT NULL AS cancelled
         FROM mek_ops_jobs q JOIN mek_ops_leads l ON l.account_id=q.account_id AND l.phone=q.phone
         LEFT JOIN mek_ops_campaigns c ON c.account_id=q.account_id AND c.id=q.campaign_id
         WHERE q.id=$1 AND q.account_id=$2
       )
-      UPDATE mek_ops_jobs q SET status=CASE WHEN decision.defer THEN 'PENDING' ELSE 'SKIPPED' END,
+      UPDATE mek_ops_jobs q SET status=CASE WHEN decision.defer AND NOT decision.opt_out THEN 'PENDING' ELSE 'SKIPPED' END,
+        bulk_outcome=CASE WHEN decision.opt_out THEN 'OPT_OUT' WHEN decision.cancelled THEN 'CANCELLED' ELSE q.bulk_outcome END,
         attempts=GREATEST(attempts-1,0), updated_at=now(),
         error=CASE WHEN decision.defer THEN NULL ELSE 'Contato ou regra já não atende aos critérios do envio.' END
       FROM decision WHERE q.id=decision.id AND q.account_id=$2 AND q.status='SENDING'
     `, [id,this.accountId]);
   }
 
-  async settleJob(id, {status,messageId=null,error=null,retryAfterSeconds=null}) {
+  async settleJob(id, {status,messageId=null,error=null,retryAfterSeconds=null,historyStore=this,refundAttempt=false}) {
     await this.transaction(async client => {
+      if (status === "PENDING") {
+        const { rowCount } = await client.query(`UPDATE mek_ops_jobs q
+          SET status='SKIPPED',bulk_outcome=CASE WHEN ${isBulkSuppressed("q.phone")} THEN 'OPT_OUT' ELSE 'CANCELLED' END,
+            error=NULL,updated_at=now()
+          FROM mek_ops_campaigns c WHERE (c.account_id,c.id)=(q.account_id,q.campaign_id)
+            AND q.id=$1 AND q.account_id=$2 AND q.status='SENDING' AND q.bulk_payload IS NOT NULL
+            AND (c.cancelled_at IS NOT NULL OR ${isBulkSuppressed("q.phone")})`,[id,this.accountId]);
+        if (rowCount) return;
+      }
       const {rowCount} = await client.query(`
         UPDATE mek_ops_jobs SET status=$2,provider_id=COALESCE($3,provider_id),error=$4,
           available_at=CASE WHEN $5::integer IS NULL THEN available_at ELSE now()+$5*interval '1 second' END,
+          attempts=CASE WHEN $7 THEN GREATEST(0,attempts-1) ELSE attempts END,
           updated_at=now() WHERE id=$1 AND account_id=$6 AND status='SENDING'
-      `, [id,status,messageId,error,retryAfterSeconds,this.accountId]);
+      `, [id,status,messageId,error,retryAfterSeconds,this.accountId,refundAttempt]);
       if (rowCount && retryAfterSeconds) await client.query(
         "UPDATE mek_ops_worker SET next_send_at=GREATEST(next_send_at,now()+$1::integer*interval '1 second') WHERE id=1 AND account_id=$2",
         [retryAfterSeconds,this.accountId]);
-      if (rowCount && messageId) await this.syncOutboundHistory(client, id);
+      if (rowCount && messageId) await historyStore.syncOutboundHistory(client, id);
     });
   }
 
@@ -488,7 +546,7 @@ export class OperationsStore {
       const {rows} = await client.query(`
       UPDATE mek_ops_jobs SET provider_id=COALESCE(provider_id,$1),status=$2,
         error=CASE WHEN $2='FAILED' THEN 'A Meta informou falha na entrega.' ELSE NULL END,updated_at=now()
-      WHERE account_id=$4 AND (provider_id=$1 OR (id=$3::bigint AND provider_id IS NULL))
+      WHERE COALESCE(sender_account_id,account_id)=$4 AND (provider_id=$1 OR (id=$3::bigint AND provider_id IS NULL))
         AND status IN ('SENDING','SUBMITTED','SENT','DELIVERED','READ','UNCERTAIN','FAILED')
         AND CASE
           WHEN $2='FAILED' THEN status IN ('SENDING','SUBMITTED','SENT','UNCERTAIN')
@@ -503,19 +561,19 @@ export class OperationsStore {
   async syncOutboundHistory(client, jobId) {
     let identity = {};
     if (this.crm) {
-      const {rows: [job]} = await client.query("SELECT phone FROM mek_ops_jobs WHERE id=$1 AND account_id=$2", [jobId,this.accountId]);
+      const {rows: [job]} = await client.query("SELECT phone FROM mek_ops_jobs WHERE id=$1 AND COALESCE(sender_account_id,account_id)=$2", [jobId,this.accountId]);
       if (!job) return;
       identity = await this.crm.resolve({ remoteJid: `${job.phone}@s.whatsapp.net`, phone: job.phone }, client);
     }
     const { rows: [written] } = await client.query(`INSERT INTO mek_whatsapp_messages AS previous
       (account_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status,raw_payload,sent_at,delivered_at,read_at,
        customer_id,chat_id,lid,crm_conversation_id)
-      SELECT account_id,'OUTBOUND',phone || '@s.whatsapp.net',phone,'TEMPLATE','Modelo: ' || template_name,provider_id,
+      SELECT COALESCE(sender_account_id,account_id),'OUTBOUND',phone || '@s.whatsapp.net',phone,'TEMPLATE','Modelo: ' || template_name,provider_id,
              CASE WHEN status='FAILED' THEN 'ERROR' ELSE status END,
              jsonb_build_object('channel','WHATSAPP_BUSINESS','templateName',template_name,'jobId',id::text),
              now(),CASE WHEN status IN ('DELIVERED','READ') THEN now() END,CASE WHEN status='READ' THEN now() END,
              $3::bigint,$4::bigint,$5::text,CASE WHEN phone ~ '${PHONE_PATTERN}' THEN 'phone:' || phone END
-      FROM mek_ops_jobs WHERE id=$1 AND account_id=$2 AND provider_id IS NOT NULL
+      FROM mek_ops_jobs WHERE id=$1 AND COALESCE(sender_account_id,account_id)=$2 AND provider_id IS NOT NULL
       ON CONFLICT (account_id,whatsapp_message_id) DO UPDATE SET status=EXCLUDED.status,updated_at=now(),
         crm_conversation_id=COALESCE(previous.crm_conversation_id,EXCLUDED.crm_conversation_id),
         delivered_at=COALESCE(previous.delivered_at,EXCLUDED.delivered_at),

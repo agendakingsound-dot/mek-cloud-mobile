@@ -904,7 +904,8 @@ app.use(automationRoutes({ registry, requireAdmin, requireApi, selectAccount,
 app.use("/api/admin", accountsRouter({ registry, requireAdmin, selectAccount, sensitive, ready: () => schemaReady && operationsReady }));
 app.use("/api/admin", operationsRouter({
   requireAdmin, ready: () => operationsReady && schemaReady,
-  resolveAccount: req => registry.get(req.get("X-MEK-Account") || PRIMARY_ACCOUNT_ID), dryRun: DRY_RUN_ENABLED,
+  resolveAccount: req => registry.get(req.get("X-MEK-Account") || PRIMARY_ACCOUNT_ID),
+  dryRun: DRY_RUN_ENABLED, listAccounts: () => [...registry.entries.values()],
 }));
 
 app.use("/assets", express.static(fileURLToPath(new URL("./public/assets/", import.meta.url)), { index: false }));

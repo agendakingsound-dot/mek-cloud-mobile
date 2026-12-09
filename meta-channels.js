@@ -8,6 +8,8 @@ const TEMPLATE_NAME = /^[a-z0-9_]{1,512}$/;
 const TEMPLATE_LANGUAGE = /^[a-z]{2,3}(?:_[A-Za-z]{2,4})?$/;
 const TEMPLATE_CATEGORIES = new Set(['MARKETING', 'UTILITY', 'AUTHENTICATION']);
 const STATIC_BUTTON_TYPES = new Set(['URL', 'PHONE_NUMBER']);
+const CAMPAIGN_COMPONENT_TYPES = new Set(['HEADER', 'BODY', 'FOOTER', 'BUTTONS']);
+const MEDIA_HEADER_TYPES = new Set(['IMAGE', 'VIDEO', 'DOCUMENT']);
 const RECEIPT_STATUSES = new Set(['sent', 'delivered', 'read', 'failed']);
 const RATE_LIMIT_CODES = new Set([4, 17, 32, 613, 80006, 80008, 130429, 131056]);
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -47,19 +49,25 @@ function requireTemplateIdentity(templateName, language) {
   }
 }
 
+function staticButtons(component) {
+  return Array.isArray(component.buttons) && component.buttons.every((button) => STATIC_BUTTON_TYPES.has(button?.type)
+    && !/\{\{|%7b%7b/i.test(button.url ?? ''));
+}
+
+function staticText(text) {
+  return typeof text === 'string' && !text.includes('{{');
+}
+
 function isStaticTemplate(template) {
   const components = items(template.components);
   if (!components.some((component) => component?.type === 'BODY')) return false;
 
   return components.every((component) => {
-    if (component?.type === 'BUTTONS') {
-      return Array.isArray(component.buttons) && component.buttons.every((button) => STATIC_BUTTON_TYPES.has(button?.type)
-        && !/\{\{|%7b%7b/i.test(button.url ?? ''));
-    }
+    if (component?.type === 'BUTTONS') return staticButtons(component);
 
     return ['HEADER', 'BODY', 'FOOTER'].includes(component?.type)
       && (component.type !== 'HEADER' || component.format === 'TEXT')
-      && typeof component.text === 'string' && !component.text.includes('{{');
+      && staticText(component.text);
   });
 }
 
@@ -69,6 +77,106 @@ function isApproved(template) {
 
 function templateSummary(template) {
   return { templateName: template.name, language: template.language, category: template.category };
+}
+
+function positionalBodyCount(text) {
+  if (!trim(text)) return null;
+  const positions = new Set();
+  const unmarked = text.replace(/\{\{([1-9]\d*)\}\}/g, (_variable, index) => {
+    positions.add(Number(index));
+    return '';
+  });
+  if (/\{\{|\}\}/.test(unmarked) || [...positions].some((index) => index > positions.size)) return null;
+  return positions.size;
+}
+
+function campaignTemplateSummary(template) {
+  if (!isApproved(template) || template.category !== 'MARKETING'
+    || (template.parameter_format != null && template.parameter_format !== 'POSITIONAL')) return null;
+
+  const components = new Map();
+  for (const component of items(template.components)) {
+    if (!CAMPAIGN_COMPONENT_TYPES.has(component?.type) || components.has(component.type)) return null;
+    components.set(component.type, component);
+  }
+  const bodyParameterCount = positionalBodyCount(components.get('BODY')?.text);
+  const header = components.get('HEADER');
+  const footer = components.get('FOOTER');
+  const buttons = components.get('BUTTONS');
+  const headerMediaType = MEDIA_HEADER_TYPES.has(header?.format) ? header.format : null;
+  if (bodyParameterCount === null
+    || (header && !headerMediaType && (header.format !== 'TEXT' || !staticText(header.text)))
+    || (footer && !staticText(footer.text))
+    || (buttons && !staticButtons(buttons))) return null;
+  return { ...templateSummary(template), bodyParameterCount, headerMediaType };
+}
+
+function invalidTemplateParameters(message) {
+  return new MetaGraphError('META_TEMPLATE_PARAMETERS_INVALID', message);
+}
+
+function textParameter(text) {
+  if (!trim(text)) throw invalidTemplateParameters('Preencha todos os parâmetros de texto do modelo.');
+  return { type: 'text', text };
+}
+
+function mediaParameter(media) {
+  const type = trim(media?.type).toUpperCase();
+  const id = trim(media?.id);
+  if (!MEDIA_HEADER_TYPES.has(type) || !GRAPH_ID.test(id) || media.link != null) {
+    throw invalidTemplateParameters('Informe o ID oficial da Meta para a mídia do cabeçalho.');
+  }
+  const name = type.toLowerCase();
+  return { type: name, [name]: { id } };
+}
+
+export function buildWhatsAppTemplateComponents({ template, values = [], media = null }) {
+  const headerType = template?.headerMediaType;
+  const count = template?.bodyParameterCount;
+  if (template?.category !== 'MARKETING' || !Number.isSafeInteger(count) || count < 0
+    || (headerType !== null && !MEDIA_HEADER_TYPES.has(headerType))) {
+    throw invalidTemplateParameters('Escolha um modelo de marketing aprovado para a campanha.');
+  }
+  if (!Array.isArray(values) || values.length !== count) {
+    throw invalidTemplateParameters('Informe a quantidade de parâmetros de texto exigida pelo modelo.');
+  }
+  if (headerType ? trim(media?.type).toUpperCase() !== headerType : media != null) {
+    throw invalidTemplateParameters('A mídia deve corresponder ao cabeçalho do modelo aprovado.');
+  }
+
+  const components = [];
+  if (headerType) components.push({ type: 'header', parameters: [mediaParameter(media)] });
+  if (count) components.push({ type: 'body', parameters: Array.from(values, textParameter) });
+  return components;
+}
+
+function sendComponents(components) {
+  if (!Array.isArray(components) || components.length > 2) {
+    throw invalidTemplateParameters('Os componentes de envio do modelo são inválidos.');
+  }
+  const types = new Set();
+  return Array.from(components, (component) => {
+    const type = component?.type;
+    const parameters = component?.parameters;
+    if (types.has(type) || !Array.isArray(parameters) || !parameters.length) {
+      throw invalidTemplateParameters('Os componentes de envio do modelo são inválidos.');
+    }
+    types.add(type);
+    if (type === 'body') {
+      return { type, parameters: Array.from(parameters, (parameter) => {
+        if (parameter?.type !== 'text' || parameter.parameter_name != null) {
+          throw invalidTemplateParameters('O corpo do modelo aceita apenas parâmetros posicionais de texto.');
+        }
+        return textParameter(parameter.text);
+      }) };
+    }
+    if (type === 'header' && parameters.length === 1) {
+      const mediaType = parameters[0]?.type;
+      const media = parameters[0]?.[mediaType];
+      return { type, parameters: [mediaParameter({ type: mediaType, id: media?.id, link: media?.link })] };
+    }
+    throw invalidTemplateParameters('Os componentes de envio do modelo são inválidos.');
+  });
 }
 
 function retryAfterSeconds(header) {
@@ -114,19 +222,27 @@ export class MetaChannels {
     };
   }
 
-  async listApprovedTemplates() {
-    const templates = await this.#readTemplates();
+  async listApprovedTemplates({ bulk = false } = {}) {
+    const templates = await this.#readTemplates(undefined, bulk);
+    if (bulk) return templates.map(campaignTemplateSummary).filter(Boolean);
     return templates.filter((template) => isApproved(template) && isStaticTemplate(template)).map(templateSummary);
   }
 
-  async approvedTemplate({ templateName, language }) {
+  async approvedTemplate({ templateName, language }, { bulk = false } = {}) {
     requireTemplateIdentity(templateName, language);
-    const templates = await this.#readTemplates(templateName);
+    const templates = await this.#readTemplates(templateName, bulk);
     const approved = templates.find((template) => template?.name === templateName
-      && template.language === language && isApproved(template));
+      && template.language === language && isApproved(template) && (!bulk || template.category === 'MARKETING'));
 
     if (!approved) {
-      throw new MetaGraphError('META_TEMPLATE_NOT_APPROVED', 'Este modelo e idioma precisam de aprovação da Meta.');
+      throw new MetaGraphError('META_TEMPLATE_NOT_APPROVED', bulk
+        ? 'Escolha um modelo de marketing aprovado pela Meta no idioma da campanha.'
+        : 'Este modelo e idioma precisam de aprovação da Meta.');
+    }
+    if (bulk) {
+      const summary = campaignTemplateSummary(approved);
+      if (summary) return summary;
+      throw new MetaGraphError('META_TEMPLATE_UNSUPPORTED', 'Use parâmetros posicionais no corpo e mídia compatível no cabeçalho.');
     }
     if (!isStaticTemplate(approved)) {
       throw new MetaGraphError('META_TEMPLATE_UNSUPPORTED', 'Use um modelo de texto aprovado sem parâmetros dinâmicos.');
@@ -134,7 +250,7 @@ export class MetaChannels {
     return templateSummary(approved);
   }
 
-  async sendWhatsAppTemplate({ phone, templateName, language, reference }) {
+  async sendWhatsAppTemplate({ phone, templateName, language, reference, components }) {
     requireTemplateIdentity(templateName, language);
     const recipient = trim(phone).replace(/^\+/, '');
     if (!PHONE_NUMBER.test(recipient)) {
@@ -151,6 +267,10 @@ export class MetaChannels {
       type: 'template',
       template: { name: templateName, language: { code: language } },
     };
+    if (components !== undefined) {
+      const normalized = sendComponents(components);
+      if (normalized.length) body.template.components = normalized;
+    }
     if (reference != null) body.biz_opaque_callback_data = reference;
 
     const { data, status } = await this.#request(id, 'messages', token, { body });
@@ -188,9 +308,10 @@ export class MetaChannels {
     return { id: trim(this.#env[idKey]), token: trim(this.#env[tokenKey]) };
   }
 
-  async #readTemplates(templateName) {
+  async #readTemplates(templateName, bulk) {
     const { id, token } = this.#credentials('META_WHATSAPP_BUSINESS_ACCOUNT_ID', 'META_WHATSAPP_ACCESS_TOKEN');
-    const query = { fields: 'name,language,status,category,components', limit: '100' };
+    const fields = 'name,language,status,category,components' + (bulk ? ',parameter_format' : '');
+    const query = { fields, limit: '100' };
     if (templateName) query.name = templateName;
     const templates = [];
     const cursors = new Set();

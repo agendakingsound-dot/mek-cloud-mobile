@@ -2,6 +2,9 @@ import express from "express";
 import { AccountError, PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
 import { AUDIENCES, OperationsError, RULES, STAGES } from "./operations-store.js";
 import { normalizePairingPhone } from "./whatsapp.js";
+import { buildWhatsAppTemplateComponents } from "./meta-channels.js";
+import { BulkCampaigns, bulkConfig, bulkSenders } from "./bulk-campaigns.js";
+import { bulkAudienceChoices } from "./bulk-audience.js";
 
 const TEMPLATE = /^[a-z0-9_]{1,128}$/;
 const LANGUAGE = /^[a-z]{2,3}(?:_[A-Z]{2})?$/;
@@ -82,7 +85,30 @@ async function checkTemplate(meta, model, category, dryRun) {
   }
 }
 
-export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, meta, dryRun, resolveAccount }) {
+async function bulkTemplate(job, senders, { preview = false, cache } = {}) {
+  if (!senders.length) fail("WHATSAPP_BUSINESS_SETUP_REQUIRED", "Selecione uma conta com WhatsApp Business Platform configurado.", 409);
+  let latest;
+  for (const sender of senders) {
+    try {
+      const key = `bulk:${sender.id}:${job.templateName}:${job.language}`;
+      let entry = cache?.get(key);
+      if (!entry || entry.until <= Date.now()) {
+        entry = { item: await sender.meta.approvedTemplate(job, { bulk: true }), until: Date.now()+60000 };
+        if (cache?.size >= 100) cache.clear();
+        cache?.set(key,entry);
+      }
+      const template = entry.item;
+      if (template.category !== MARKETING) fail("META_TEMPLATE_CATEGORY", "Use um modelo Marketing aprovado.", 409);
+      const values = preview ? job.bulk.variables.map(() => "Prévia") : job.bulkPayload.values;
+      const media = preview ? job.bulk.media : job.bulkPayload.media;
+      const components = buildWhatsAppTemplateComponents({ template, values, media });
+      return { sender, components };
+    } catch (error) { latest = error; }
+  }
+  throw latest;
+}
+
+export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, meta, dryRun, resolveAccount, listAccounts = () => [] }) {
   const router = express.Router();
   router.use(["/operations", "/leads", "/campaigns", "/automations"], requireAdmin, async (req, res, next) => {
     if (!ready()) return res.status(503).json({
@@ -144,11 +170,20 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
     res.json({ campaigns: await req.operationsAccount.operationsStore.listCampaigns() });
   });
 
+  router.get("/campaigns/bulk-options", async (req, res) => {
+    const account = req.operationsAccount;
+    const accounts = [...new Map([account,...listAccounts()].map(item => [item.id,item])).values()]
+      .filter(item => !item.retiring).map(item => ({ id:item.id, name:item.name || item.id,
+        configured: bulkSenders(item, [], item.id).length > 0 }));
+    res.json({ accounts, ...(await bulkAudienceChoices(account.operationsStore.pool, account.id)) });
+  });
+
   router.post("/campaigns", async (req, res) => {
     const data = req.body ?? {};
     if (!AUDIENCES.includes(data.audience)) fail("INVALID_AUDIENCE", "Selecione um público válido.");
     const campaign = await req.operationsAccount.operationsStore.createCampaign({
       ...template(data, true), name: field(data.name, 100, "o nome da campanha", true), audience: data.audience,
+      bulk: data.mode === "BULK" ? bulkConfig(data) : null,
     });
     res.status(201).json({ campaign });
   });
@@ -168,18 +203,43 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
     const { operationsStore: store } = req.operationsAccount;
     const options = page(req.query, /^[1-9]\d{0,17}$/, 40);
     const campaign = await findCampaign(store, req.params.id);
-    const [eligibleContacts, queue] = await Promise.all([
-      campaign.status === "DRAFT" ? store.countAudience(campaign.audience) : null,
+    const [audience, queue] = await Promise.all([
+      campaign.status !== "DRAFT" ? null : campaign.bulk
+        ? new BulkCampaigns(store).preview(campaign) : store.countAudience(campaign.audience),
       store.listCampaignJobs(campaign.id, options),
     ]);
-    res.json({ campaign, eligibleContacts, ...queue });
+    res.json({ campaign, eligibleContacts: campaign.bulk ? audience?.eligible ?? null : audience,
+      ...(campaign.bulk && { preview: audience }), ...queue });
   });
+
+  async function verifyBulk(req, campaign) {
+    if (!campaign.bulk) fail("CAMPAIGN_NOT_FOUND", "Campanha em massa não encontrada.", 404);
+    if (dryRun) fail("MEK_DRY_RUN_BLOCKED", "Envios bloqueados neste ambiente de teste.", 409);
+    try {
+      return await bulkTemplate(campaign, bulkSenders(req.operationsAccount,listAccounts(),campaign.bulk.senderAccountId), { preview: true });
+    } catch (error) {
+      if (error instanceof OperationsError) throw error;
+      fail(error.code || "META_UNAVAILABLE", "Confira se o modelo Marketing está aprovado e se os parâmetros e a mídia são compatíveis.", 409);
+    }
+  }
 
   router.post("/campaigns/:id/start", async (req, res) => {
     const { operationsStore: store, meta } = req.operationsAccount;
     const campaign = await findCampaign(store, req.params.id);
     if (campaign.status === "RUNNING") return res.json({ campaign });
     if (campaign.status === "COMPLETED") fail("CAMPAIGN_COMPLETED", "Esta fila já foi concluída.", 409);
+    if (campaign.bulk) {
+      const { previewDigest, scheduledAt = null } = req.body ?? {};
+      if (campaign.status === "DRAFT" && (typeof previewDigest !== "string" || !/^[a-f0-9]{64}$/.test(previewDigest))) {
+        fail("AUDIENCE_CONFIRMATION_REQUIRED", "Atualize e confirme a prévia antes de iniciar.");
+      }
+      const due = typeof scheduledAt === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(scheduledAt) ? Date.parse(scheduledAt) : NaN;
+      if (scheduledAt !== null && (!Number.isFinite(due) || due <= Date.now())) {
+        fail("INVALID_SCHEDULE", "Informe data e hora futuras para o envio.");
+      }
+      await verifyBulk(req,campaign);
+      return res.json({ campaign: await new BulkCampaigns(store).start(campaign.id, previewDigest, scheduledAt) });
+    }
     const expected = req.body?.expectedAudienceCount;
     if (campaign.status === "DRAFT" && (!Number.isSafeInteger(expected) || expected < 1)) {
       fail("AUDIENCE_CONFIRMATION_REQUIRED", "Confirme a quantidade de contatos antes de iniciar.");
@@ -192,6 +252,25 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
     const campaign = await req.operationsAccount.operationsStore.pauseCampaign(req.params.id);
     if (!campaign) fail("CAMPAIGN_NOT_FOUND", "Campanha não encontrada.", 404);
     res.json({ campaign });
+  });
+
+  router.post("/campaigns/:id/test", async (req, res) => {
+    const { operationsStore: store } = req.operationsAccount;
+    const campaign = await findCampaign(store,req.params.id);
+    await verifyBulk(req,campaign);
+    const job = await new BulkCampaigns(store).test(campaign.id,phone(req.body?.phone));
+    res.status(202).json({ job });
+  });
+
+  router.post("/campaigns/:id/cancel", async (req, res) => {
+    res.json({ campaign: await new BulkCampaigns(req.operationsAccount.operationsStore).cancel(req.params.id) });
+  });
+
+  router.post("/campaigns/:id/retry", async (req, res) => {
+    const { operationsStore: store } = req.operationsAccount;
+    const campaign = await findCampaign(store,req.params.id);
+    await verifyBulk(req,campaign);
+    res.json(await new BulkCampaigns(store).retry(campaign.id));
   });
 
   router.put("/automations/:kind", async (req, res) => {
@@ -210,7 +289,7 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
   });
 
   router.use((error, _req, res, _next) => {
-    if (error instanceof OperationsError || error instanceof AccountError) {
+    if (error instanceof OperationsError || error instanceof AccountError || (error.status === 400 && /^INVALID_BULK_/.test(error.code))) {
       return res.status(error.status).json({ error: error.code, message: error.message });
     }
     console.error("[OPERATIONS][API]", error.code || error.name);
@@ -219,8 +298,10 @@ export function operationsRouter({ requireAdmin, store, ready, whatsappStatus, m
   return router;
 }
 
-export function startOperationsWorker({ store, ready, meta, dryRun }) {
-  if (dryRun || meta.getChannelStatus().whatsappBusiness.status !== "CONFIGURED") return;
+export function startOperationsWorker({ store, ready, meta, dryRun, listAccounts }) {
+  const own = { id:store.accountId,meta,operationsStore:store };
+  const ownConfigured = () => meta.getChannelStatus().whatsappBusiness.status === "CONFIGURED";
+  if (dryRun || (!listAccounts && !ownConfigured())) return;
   let running = false;
   const approved = new Map();
   return setInterval(async () => {
@@ -229,8 +310,28 @@ export function startOperationsWorker({ store, ready, meta, dryRun }) {
     let job;
     let sending = false;
     try {
-      job = await store.claimJob();
+      const senders = bulkSenders(own,listAccounts?.() || []);
+      if (!ownConfigured() && !senders.length) return;
+      job = await store.claimJob({ bulkOnly: !ownConfigured() });
       if (!job) return;
+      if (job.bulkPayload) {
+        const eligible = senders.filter(sender => job.bulkPayload.senderAccountId === "AUTO" || sender.id === job.bulkPayload.senderAccountId);
+        if (!eligible.length) {
+          await store.settleJob(job.id,{ status:"PENDING",retryAfterSeconds:60,refundAttempt:true,error:"Conta de envio indisponível." });
+          return;
+        }
+        const { sender, components } = await bulkTemplate(job,eligible,{cache:approved});
+        const assignment = await store.assignBulkSender(job,sender.id);
+        if (assignment !== "READY") {
+          if (assignment === "INELIGIBLE") await store.deferOrSkipJob(job.id);
+          else await store.settleJob(job.id,{ status:"PENDING",retryAfterSeconds:3,refundAttempt:true });
+          return;
+        }
+        sending = true;
+        const { messageId } = await sender.meta.sendWhatsAppTemplate({ ...job, components, reference: `mek-ops-${job.id}` });
+        await store.settleJob(job.id,{ status:"SUBMITTED",messageId,historyStore:sender.operationsStore });
+        return;
+      }
       const key = `${job.templateName}:${job.language}`;
       let cached = approved.get(key);
       if (!cached || cached.until <= Date.now()) {

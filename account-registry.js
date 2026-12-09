@@ -87,7 +87,7 @@ export class AccountRegistry {
       };
       context.worker = startOperationsWorker({
         store: operationsStore, ready: () => !context.retiring && this.ready(),
-        meta: context.meta, dryRun: this.dryRun,
+        meta: context.meta, dryRun: this.dryRun, listAccounts: () => [...this.entries.values()],
       });
       context.automationWorker = startAutomationWorker(context, {
         ready: this.ready, dryRun: this.dryRun, resolveAccount: id => this.entries.get(id),

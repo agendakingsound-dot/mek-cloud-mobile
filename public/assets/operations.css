@@ -139,6 +139,8 @@
 .ops-button-group { display: flex; flex-wrap: wrap; gap: 8px; }
 .ops-more { margin-block-start: 12px; }
 .ops-toolbar:empty { display: none; }
+.ops-bulk-fields { display: grid; gap: 13px; min-inline-size: 0; padding: 0; margin: 0; border: 0; }
+.ops-bulk-detail-field { margin-block-start: 14px; }
 .ops-queue-heading { margin: 20px 0 8px; font-size: .93rem; }
 .ops-table-wrap { max-inline-size: 100%; overflow: auto; }
 .ops-table {
