@@ -17,6 +17,8 @@ const ui = {
   accountName: byId("conversation-account-name"),
   backAccounts: byId("back-to-accounts"),
   search: byId("conversation-search"),
+  folders: byId("conversation-folders"),
+  foldersStatus: byId("conversation-folders-status"),
   list: byId("conversation-list"),
   listStatus: byId("conversation-list-status"),
   moreConversations: byId("load-more-conversations"),
@@ -48,11 +50,9 @@ const ui = {
   labelList: byId("conversation-label-list"),
   labelEdit: byId("conversation-edit-labels"),
   labelDialog: byId("conversation-label-dialog"),
-  labelForm: byId("conversation-label-form"),
   labelOptions: byId("conversation-label-options"),
   labelStatus: byId("conversation-label-status"),
   labelCancel: byId("conversation-label-cancel"),
-  labelSave: byId("conversation-label-save"),
   createLabel: byId("conversation-new-label-form"),
   createLabelInput: byId("conversation-new-label"),
   createLabelSave: byId("conversation-new-label-save"),
@@ -61,7 +61,23 @@ const ui = {
 const sessionKey = "mekAdminToken";
 const inbox = "/api/admin/inbox/conversations";
 const inboxAccounts = "/api/admin/inbox/accounts";
+const inboxLabels = "/api/admin/inbox/labels";
 const allAccounts = "all";
+const labelColors = [
+  "#e27979", "#e5a143", "#d5ac38", "#9ab249", "#55ac6b", "#47a795", "#43a9b5",
+  "#5799d1", "#627ec7", "#8877c5", "#ac79c0", "#d16da9", "#ce8570", "#ad8b71",
+  "#8e9b56", "#429785", "#567a97", "#7c829d", "#a57994", "#a19580",
+];
+const labelSyncLabels = {
+  LOCAL: "No painel",
+  PENDING: "Aguardando sincronização",
+  OFFLINE: "WhatsApp offline",
+  APPLIED: "Enviada ao WhatsApp",
+  SYNCED: "Sincronizada",
+  FAILED: "Falha na sincronização",
+  UNSUPPORTED: "No painel",
+};
+const countFormat = new Intl.NumberFormat("pt-BR");
 const clock = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" });
 const shortDate = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short" });
 const longDate = new Intl.DateTimeFormat("pt-BR", { dateStyle: "long" });
@@ -139,7 +155,11 @@ const state = {
   active: null,
   accounts: [],
   accountFilter: allAccounts,
-  labelSaving: false,
+  labelFolder: null,
+  folders: new Map(),
+  foldersTotal: null,
+  foldersRequest: null,
+  foldersLoadedAt: 0,
 };
 let authAttempt = 0;
 
@@ -205,6 +225,7 @@ function clearConversationState() {
   state.accountsLoadedAt = 0;
   state.listRequest?.abort();
   state.listRequest = null;
+  clearFolders();
   releaseThread(state.active);
   state.active = null;
   state.listLoaded = false;
@@ -319,11 +340,14 @@ function accountFor(id) {
 
 function applyAccountFilter(id, view = "list") {
   state.accountFilter = id;
+  clearFolders();
   ui.accountName.textContent = id === allAccounts ? "Todas as contas" : accountCaption(accountFor(id));
   ui.workspace.dataset.view = view;
   ui.openNew.hidden = !state.accounts.some(account => account.provider === "BAILEYS");
   note(ui.accountsStatus, state.accounts.length ? "" : "Cadastre uma conta em Administração.");
   renderAccounts();
+  renderFolders();
+  void loadLabelFolders();
   resetList();
   if (view === "list") ui.search.focus({ preventScroll: true });
 }
@@ -414,6 +438,102 @@ function contentFor(content, type) {
   return content || messageTypeLabels[type] || "Conteúdo indisponível";
 }
 
+function labelGroupKey(label) {
+  return JSON.stringify([label.name, label.color ?? null]);
+}
+
+function groupLabels(labels) {
+  const groups = new Map();
+  for (const label of labels) {
+    const key = labelGroupKey(label);
+    if (!groups.has(key)) groups.set(key, { name: label.name, color: label.color, labels: [] });
+    groups.get(key).labels.push(label);
+  }
+  return new Map([...groups].sort(([, a], [, b]) => a.name.localeCompare(b.name, "pt-BR")));
+}
+
+function labelDot(index) {
+  const dot = make("span", "conversation-label-dot");
+  dot.setAttribute("aria-hidden", "true");
+  if (Number.isInteger(index) && labelColors[index]) dot.style.setProperty("--label-color", labelColors[index]);
+  return dot;
+}
+
+function labelCount(value) {
+  if (value == null) return null;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+function folderCount(group) {
+  return labelCount(group.labels[0].groupCount) ??
+    group.labels.reduce((total, label) => total + (labelCount(label.count) ?? 0), 0);
+}
+
+function renderFolders() {
+  const focused = ui.folders.contains(document.activeElement) ? document.activeElement.dataset.folder : undefined;
+  let focus;
+  const entry = (key, name, color, count) => {
+    const item = make("li");
+    const button = make("button", "conversation-folder");
+    button.type = "button";
+    button.dataset.folder = key ?? "";
+    button.setAttribute("aria-pressed", String(state.labelFolder === key));
+    if (key !== null) button.append(labelDot(color));
+    button.append(make("span", "conversation-folder-name", name));
+    if (count !== null) button.append(make("span", "conversation-folder-count", countFormat.format(count)));
+    button.title = name;
+    item.append(button);
+    if (button.dataset.folder === focused) focus = button;
+    return item;
+  };
+  ui.folders.replaceChildren(entry(null, "Todas", null, state.foldersTotal),
+    ...[...state.folders].map(([key, group]) => entry(key, group.name, group.color, folderCount(group))));
+  if (focused !== undefined) (focus || ui.folders.querySelector('[aria-pressed="true"]'))?.focus({ preventScroll: true });
+}
+
+function clearFolders() {
+  state.foldersRequest?.abort();
+  state.foldersRequest = null;
+  state.foldersLoadedAt = 0;
+  state.folders = new Map();
+  state.foldersTotal = null;
+  state.labelFolder = null;
+  ui.folders.replaceChildren();
+  note(ui.foldersStatus);
+}
+
+async function loadLabelFolders({ force = false, refreshList = true } = {}) {
+  if (!state.token || (!force && (state.foldersRequest || Date.now() - state.foldersLoadedAt < 25_000))) return;
+  state.foldersRequest?.abort();
+  const controller = new AbortController();
+  state.foldersRequest = controller;
+  const filter = state.accountFilter;
+  const query = filter === allAccounts ? "" : "?" + new URLSearchParams({ accountId: filter });
+  try {
+    const result = await request(inboxLabels + query, { signal: controller.signal });
+    if (state.foldersRequest !== controller) return;
+    state.foldersLoadedAt = Date.now();
+    const prior = state.folders.get(state.labelFolder);
+    state.folders = groupLabels(result.labels);
+    state.foldersTotal = labelCount(result.totalCount);
+    const current = state.folders.get(state.labelFolder);
+    if (!current) state.labelFolder = null;
+    renderFolders();
+    note(ui.foldersStatus);
+    const ids = group => group.labels.map(label => label.id).sort().join(",");
+    if (prior && (!current || ids(prior) !== ids(current) || (refreshList && folderCount(prior) !== folderCount(current)))) {
+      resetList();
+    }
+  } catch (error) {
+    if (error.name !== "AbortError" && state.foldersRequest === controller) {
+      note(ui.foldersStatus, "Não foi possível carregar as etiquetas.", "error");
+    }
+  } finally {
+    if (state.foldersRequest === controller) state.foldersRequest = null;
+  }
+}
+
 function renderConversations() {
   const focusedKey = ui.list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
   const conversations = [...state.conversations.values()].sort((a, b) =>
@@ -461,6 +581,8 @@ async function loadConversations({ more = false, quiet = false } = {}) {
   const controller = new AbortController();
   state.listRequest = controller;
   const search = new URLSearchParams({ account: state.accountFilter, search: state.search, limit: "30" });
+  const folder = state.folders.get(state.labelFolder);
+  if (folder) search.set("labels", folder.labels.map(label => label.id).join(","));
   if (more) search.set("before", state.listCursor);
   if (!quiet) note(ui.listStatus, "Carregando conversas…");
   ui.moreConversations.disabled = true;
@@ -469,6 +591,19 @@ async function loadConversations({ more = false, quiet = false } = {}) {
     if (state.listRequest !== controller) return;
     let changed = !state.listLoaded;
     if (!state.listLoaded || more) state.listCursor = result.nextBefore;
+    if (folder && !more && state.listLoaded) {
+      const visible = new Set(result.conversations.map(item => item.key));
+      const boundary = result.conversations.at(-1);
+      if (!result.nextBefore) state.listCursor = null;
+      for (const [key, item] of state.conversations) {
+        if (visible.has(key)) continue;
+        if (!result.nextBefore || (boundary && (compareTimes(item.lastAt, boundary.lastAt) ||
+            compareIds(item.lastId, boundary.lastId)) >= 0)) {
+          state.conversations.delete(key);
+          changed = true;
+        }
+      }
+    }
     state.listLoaded = true;
     for (const item of result.conversations) {
       const previous = state.conversations.get(item.key);
@@ -479,7 +614,8 @@ async function loadConversations({ more = false, quiet = false } = {}) {
     }
     if (changed) renderConversations();
     ui.moreConversations.hidden = !state.listCursor;
-    note(ui.listStatus, state.conversations.size ? "" : state.search ? "Nenhuma conversa encontrada." : "Ainda não há conversas no histórico.");
+    note(ui.listStatus, state.conversations.size ? "" : state.search ? "Nenhuma conversa encontrada." :
+      folder ? "Nenhuma conversa nesta pasta." : "Ainda não há conversas no histórico.");
   } catch (error) {
     if (error.name !== "AbortError" && state.listRequest === controller) {
       note(ui.listStatus, "Não foi possível carregar as conversas. Tentando novamente.", "error");
@@ -565,7 +701,7 @@ function renderThreadHeading(thread) {
   const details = [accountCaption(accountFor(ownerAccountId)), channel];
   if (contact.customerName && thread.phone) details.push(formatPhone(thread.phone));
   ui.detail.textContent = details.filter(Boolean).join(" · ");
-  ui.labels.hidden = !thread.loaded || !contact.customerId || !ownerAccountId;
+  ui.labels.hidden = !thread.loaded || !thread.inboxKey || !ownerAccountId;
 }
 
 function openConversation(contact, focus = "title") {
@@ -574,7 +710,8 @@ function openConversation(contact, focus = "title") {
     state.active = {
       contact, records: new Map(), views: new Map(), attachments: new Map(), cache: new Map(),
       cacheBytes: 0, previewQueue: new Set(), previewsLoading: 0,
-      cursor: null, loaded: false, request: null, labels: [], labelIds: [],
+      cursor: null, loaded: false, request: null, labels: new Map(), labelEdits: new Set(),
+      labelRequest: null, labelsLoadedAt: 0, labelsRevision: 0,
       ownerAccountId: contact.ownerAccountId, phone: contact.phone,
     };
     ui.messages.replaceChildren();
@@ -599,6 +736,7 @@ function openConversation(contact, focus = "title") {
 function releaseThread(thread) {
   if (!thread) return;
   thread.request?.abort();
+  thread.labelRequest?.abort();
   thread.imageObserver?.disconnect();
   thread.previewQueue.clear();
   for (const attachment of thread.attachments.values()) {
@@ -608,49 +746,141 @@ function releaseThread(thread) {
   thread.attachments.clear();
 }
 
-function customerLabelsPath(thread) {
-  return "/api/admin/customers/" + encodeURIComponent(thread.contact.customerId) + "/labels";
+function conversationLabelsPath(thread) {
+  return inbox + "/" + encodeURIComponent(thread.inboxKey || thread.contact.key) + "/labels";
 }
 
 function renderCustomerLabels(thread) {
-  const ids = new Set(thread.labelIds.map(String));
-  ui.labelList.replaceChildren(...thread.labels
-    .filter(label => ids.has(String(label.id))).map(label => make("li", "", label.name)));
+  const labels = [...thread.labels.values()].filter(label => label.assigned);
+  ui.labelList.replaceChildren(...[...groupLabels(labels).values()].map(group => {
+    const item = make("li");
+    item.append(labelDot(group.color), make("span", "", group.name));
+    return item;
+  }));
 }
 
-function labelOption(label, checked) {
-  const wrapper = make("label");
+function accountLabelKey(label) {
+  return JSON.stringify([label.accountId, label.id]);
+}
+
+function labelOption(thread, label, grouped) {
+  const key = accountLabelKey(label);
+  const pending = thread.labelEdits.has(key);
+  const wrapper = make("label", "conversation-label-option");
   const check = make("input");
   check.type = "checkbox";
-  check.value = String(label.id);
-  check.checked = checked;
-  wrapper.append(check, document.createTextNode(label.name));
+  check.dataset.label = key;
+  check.checked = label.assigned === true;
+  check.disabled = label.editable === false;
+  check.setAttribute("aria-disabled", String(pending || check.disabled));
+  const content = make("span", "conversation-label-option-content");
+  const account = accountCaption(accountFor(label.accountId)) || label.accountId;
+  const title = make("span", "conversation-label-option-title");
+  if (!grouped) title.append(labelDot(label.color));
+  title.append(document.createTextNode(grouped ? account : label.name));
+  content.append(title);
+  const sync = pending ? "Atualizando…" : (label.assigned || ["PENDING", "OFFLINE", "FAILED", "APPLIED"].includes(label.syncStatus))
+    ? labelSyncLabels[label.syncStatus] : "";
+  const details = [grouped ? "" : account, sync].filter(Boolean);
+  if (details.length) content.append(make("small", "conversation-label-option-detail", details.join(" · ")));
+  wrapper.append(check, content);
   return wrapper;
 }
 
+function renderLabelOptions(thread) {
+  const focused = ui.labelOptions.contains(document.activeElement) ? document.activeElement.dataset.label : null;
+  const groups = [...groupLabels(thread.labels.values()).values()];
+  ui.labelOptions.replaceChildren(...groups.map(group => {
+    if (group.labels.length === 1) return labelOption(thread, group.labels[0], false);
+    const fieldset = make("fieldset", "conversation-label-group");
+    const legend = make("legend");
+    const title = make("span", "conversation-label-option-title");
+    title.append(labelDot(group.color), document.createTextNode(group.name));
+    legend.append(title);
+    fieldset.append(legend, ...group.labels.map(label => labelOption(thread, label, true)));
+    return fieldset;
+  }));
+  if (focused) {
+    [...ui.labelOptions.querySelectorAll("input")].find(input => input.dataset.label === focused)?.focus({ preventScroll: true });
+  }
+}
+
 async function loadCustomerLabels(thread, edit = false) {
-  const revision = (thread.labelsRevision || 0) + 1;
-  thread.labelsRevision = revision;
-  try {
-    const [{ labels }, { labelIds }] = await Promise.all([
-      request("/api/admin/labels", { accountId: thread.ownerAccountId }),
-      request(customerLabelsPath(thread), { accountId: thread.ownerAccountId }),
-    ]);
-    if (state.active !== thread || thread.labelsRevision !== revision) return;
-    thread.labels = labels;
-    thread.labelIds = labelIds;
-    renderCustomerLabels(thread);
-    if (edit) {
-      const selected = new Set(labelIds.map(String));
-      const options = labels.map(label => labelOption(label, selected.has(String(label.id))));
-      ui.labelOptions.replaceChildren(...options);
-      ui.createLabel.reset();
-      note(ui.labelStatus, labels.length ? "" : "Ainda não há etiquetas nesta conta.");
-      ui.labelSave.disabled = !labels.length;
-      if (!ui.labelDialog.open) ui.labelDialog.showModal();
+  if (state.active !== thread || !thread.inboxKey) return;
+  if (edit) {
+    ui.createLabel.hidden = !thread.contact.customerId || !thread.ownerAccountId;
+    ui.createLabelSave.disabled = Boolean(thread.creatingLabel);
+    ui.createLabel.reset();
+    renderLabelOptions(thread);
+    note(ui.labelStatus, "Carregando etiquetas…");
+    if (!ui.labelDialog.open) {
+      ui.labelDialog.showModal();
+      ui.labelCancel.focus({ preventScroll: true });
     }
-  } catch {
-    if (edit && state.active === thread) note(ui.threadStatus, "Não foi possível carregar as etiquetas.", "error");
+  }
+  if (thread.labelEdits.size) {
+    if (edit) note(ui.labelStatus);
+    return;
+  }
+  if (!edit && (thread.labelRequest || Date.now() - thread.labelsLoadedAt < 25_000)) return;
+  thread.labelRequest?.abort();
+  const controller = new AbortController();
+  thread.labelRequest = controller;
+  try {
+    const { labels } = await request(conversationLabelsPath(thread), { signal: controller.signal });
+    if (state.active !== thread || thread.labelRequest !== controller || thread.labelEdits.size) return;
+    thread.labelsLoadedAt = Date.now();
+    thread.labels = new Map(labels.map(label => [accountLabelKey(label), label]));
+    renderCustomerLabels(thread);
+    if (ui.labelDialog.open) {
+      renderLabelOptions(thread);
+      if (!labels.length || edit) note(ui.labelStatus, labels.length ? "" : "Ainda não há etiquetas para esta conversa.");
+    }
+  } catch (error) {
+    if (error.name !== "AbortError" && edit && state.active === thread && ui.labelDialog.open) {
+      note(ui.labelStatus, "Não foi possível carregar as etiquetas.", "error");
+    }
+  } finally {
+    if (thread.labelRequest === controller) thread.labelRequest = null;
+  }
+}
+
+async function setConversationLabel(thread, label, assigned) {
+  const key = accountLabelKey(label);
+  if (thread.labelEdits.has(key) || label.editable === false || label.assigned === assigned) return;
+  const session = state.session;
+  const revision = thread.labelsRevision;
+  const current = () => state.session === session && state.active === thread && thread.labelsRevision === revision;
+  thread.labelRequest?.abort();
+  thread.labelRequest = null;
+  thread.labelEdits.add(key);
+  thread.labels.set(key, { ...label, assigned });
+  if (current()) {
+    renderCustomerLabels(thread);
+    if (ui.labelDialog.open) {
+      renderLabelOptions(thread);
+      note(ui.labelStatus);
+    }
+  }
+  try {
+    const { label: changed } = await request(conversationLabelsPath(thread), {
+      method: "PATCH", body: { accountId: label.accountId, labelId: label.id, assigned },
+    });
+    if (!changed) throw new Error("Etiqueta indisponível.");
+    if (state.session !== session) return;
+    if (current()) thread.labels.set(key, { ...label, ...changed });
+    void loadLabelFolders({ force: true, refreshList: false });
+    if (state.labelFolder !== null) resetList();
+  } catch (error) {
+    if (!current()) return;
+    thread.labels.set(key, label);
+    note(ui.labelDialog.open ? ui.labelStatus : ui.threadStatus, error.message || "Não foi possível atualizar a etiqueta.", "error");
+  } finally {
+    thread.labelEdits.delete(key);
+    if (current()) {
+      renderCustomerLabels(thread);
+      if (ui.labelDialog.open) renderLabelOptions(thread);
+    }
   }
 }
 
@@ -1054,6 +1284,7 @@ async function loadMessages({ more = false, quiet = false } = {}) {
 function updateThread(thread, data, first) {
   const previousOwner = thread.ownerAccountId;
   const previousCustomer = thread.contact.customerId;
+  const previousKey = thread.inboxKey;
   const owner = data.ownerAccountId || previousOwner;
   const ownerChanged = owner !== previousOwner;
   thread.ownerAccountId = owner;
@@ -1070,12 +1301,15 @@ function updateThread(thread, data, first) {
     ...(data.customerName ? { customerName: data.customerName } : {}),
     customerId: data.customerId ?? (ownerChanged ? null : previousCustomer),
   };
-  if (first || ownerChanged || thread.contact.customerId !== previousCustomer) {
+  if (first || thread.inboxKey !== previousKey) {
     if (ui.labelDialog.open) ui.labelDialog.close();
-    thread.labels = [];
-    thread.labelIds = [];
+    thread.labelRequest?.abort();
+    thread.labelRequest = null;
+    thread.labelsRevision += 1;
+    thread.labelsLoadedAt = 0;
+    thread.labels.clear();
     ui.labelList.replaceChildren();
-    if (thread.contact.customerId && owner) void loadCustomerLabels(thread);
+    if (thread.inboxKey) void loadCustomerLabels(thread);
   }
   renderThreadHeading(thread);
   updateComposer();
@@ -1206,6 +1440,8 @@ function refreshVisible() {
   if (!state.searchTimer) void loadConversations({ quiet: true });
   void loadMessages({ quiet: true });
   void refreshAccounts();
+  void loadLabelFolders();
+  if (state.active?.inboxKey) void loadCustomerLabels(state.active);
 }
 
 ui.login.addEventListener("submit", (event) => {
@@ -1227,61 +1463,53 @@ ui.backAccounts.addEventListener("click", () => {
   ui.workspace.dataset.view = "accounts";
   ui.accounts.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
 });
+ui.folders.addEventListener("click", event => {
+  const button = event.target.closest("button[data-folder]");
+  if (!button) return;
+  const folder = button.dataset.folder || null;
+  if (folder === state.labelFolder || (folder !== null && !state.folders.has(folder))) return;
+  state.labelFolder = folder;
+  renderFolders();
+  resetList();
+});
 ui.labelEdit.addEventListener("click", () => {
-  if (state.active?.contact.customerId) void loadCustomerLabels(state.active, true);
+  if (state.active?.inboxKey) void loadCustomerLabels(state.active, true);
 });
 ui.labelCancel.addEventListener("click", () => ui.labelDialog.close());
+ui.labelOptions.addEventListener("change", event => {
+  const thread = state.active;
+  const check = event.target;
+  const label = thread?.labels.get(check.dataset.label);
+  if (!label) return;
+  if (thread.labelEdits.has(check.dataset.label) || label.editable === false) {
+    check.checked = label.assigned === true;
+    return;
+  }
+  void setConversationLabel(thread, label, check.checked);
+});
 ui.createLabel.addEventListener("submit", async event => {
   event.preventDefault();
   const thread = state.active;
-  if (!thread?.contact.customerId || state.labelSaving) return;
+  if (!thread?.contact.customerId || thread.creatingLabel) return;
   const name = ui.createLabelInput.value.trim();
   if (!name) return;
-  state.labelSaving = true;
+  const session = state.session;
+  const accountId = thread.ownerAccountId;
+  thread.creatingLabel = true;
   ui.createLabelSave.disabled = true;
   try {
-    const accountId = thread.ownerAccountId;
     const { label } = await request("/api/admin/labels", { accountId, body: { name } });
-    if (state.active !== thread || accountId !== thread.ownerAccountId || !ui.labelDialog.open) return;
-    const existing = Array.from(ui.labelOptions.querySelectorAll("input")).find(input => input.value === String(label.id));
-    if (existing) existing.checked = true;
-    else {
-      thread.labels.push(label);
-      ui.labelOptions.append(labelOption(label, true));
-    }
-    ui.createLabel.reset();
-    ui.labelSave.disabled = false;
-    note(ui.labelStatus, "Etiqueta disponível. Salve para associá-la ao cliente.", "success");
+    if (state.session !== session) return;
+    const created = { ...label, accountId, assigned: false, syncStatus: label.syncStatus || "LOCAL" };
+    const candidate = thread.labels.get(accountLabelKey(created)) || created;
+    if (state.active === thread && ui.labelDialog.open) ui.createLabel.reset();
+    void loadLabelFolders({ force: true });
+    if (!candidate.assigned) await setConversationLabel(thread, candidate, true);
   } catch (error) {
-    if (state.active === thread) note(ui.labelStatus, error.message || "Não foi possível criar a etiqueta.", "error");
+    if (state.active === thread && ui.labelDialog.open) note(ui.labelStatus, error.message || "Não foi possível criar a etiqueta.", "error");
   } finally {
-    state.labelSaving = false;
-    ui.createLabelSave.disabled = false;
-  }
-});
-ui.labelForm.addEventListener("submit", async event => {
-  event.preventDefault();
-  const thread = state.active;
-  if (!thread?.contact.customerId || state.labelSaving) return;
-  const labelIds = [...ui.labelOptions.querySelectorAll("input:checked")].map(input => input.value);
-  thread.labelsRevision += 1;
-  state.labelSaving = true;
-  ui.labelSave.disabled = true;
-  note(ui.labelStatus);
-  try {
-    const accountId = thread.ownerAccountId;
-    const revision = thread.labelsRevision;
-    const result = await request(customerLabelsPath(thread), { accountId, method: "PATCH", body: { labelIds } });
-    if (state.active !== thread || accountId !== thread.ownerAccountId || thread.labelsRevision !== revision) return;
-    thread.labelIds = result.labelIds;
-    renderCustomerLabels(thread);
-    ui.labelDialog.close();
-    note(ui.threadStatus, "Etiquetas atualizadas.", "success");
-  } catch (error) {
-    if (state.active === thread) note(ui.labelStatus, error.message || "Não foi possível salvar as etiquetas.", "error");
-  } finally {
-    state.labelSaving = false;
-    ui.labelSave.disabled = false;
+    thread.creatingLabel = false;
+    if (state.active === thread) ui.createLabelSave.disabled = false;
   }
 });
 ui.search.addEventListener("input", () => {

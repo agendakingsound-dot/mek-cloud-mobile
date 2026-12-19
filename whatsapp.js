@@ -5,6 +5,7 @@ import makeWASocket, {
   isHostedLidUser,
   isLidUser,
   jidDecode,
+  jidNormalizedUser,
   makeCacheableSignalKeyStore,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
@@ -21,6 +22,7 @@ const PAIRING_TIMEOUT_MS = 180_000;
 const MAX_RECONNECT_ATTEMPTS = 6;
 const RECONNECT_DELAY_MS = 5_000;
 const RESTART_DELAY_MS = 250;
+const LABEL_CHAT_SERVERS = new Set(["s.whatsapp.net", "c.us", "hosted", "lid", "hosted.lid"]);
 
 function configuredWhatsAppWebVersion() {
   const value = process.env.WHATSAPP_WEB_VERSION?.trim();
@@ -87,6 +89,17 @@ function getAccountPhone(id) {
 
 function pairingError(code, message) {
   return Object.assign(new Error(message), { code });
+}
+
+function validProviderLabelId(value) {
+  return typeof value === "string" && /^[^\s\x00-\x1f\x7f]{1,128}$/u.test(value);
+}
+
+function labelChatJid(value) {
+  if (typeof value !== "string" || value.length > 100) return null;
+  const jid = jidDecode(value);
+  if (!jid || !LABEL_CHAT_SERVERS.has(jid.server) || !/^\d+$/.test(jid.user)) return null;
+  return jidNormalizedUser(value);
 }
 
 // rc14 assigns the requested phone to creds.me before sending the pairing code.
@@ -516,6 +529,7 @@ export class WhatsAppManager {
     const context = {
       socket: sock, generation: currentGeneration, attempt, creds, saveCreds,
       persistError: null, confirmationError: null, opening: false, pairingCodePending: false, qrRevision: 0,
+      labelEventWrites: Promise.resolve(), chatLabelRefresh: null,
     };
     this.socketContext = context;
     this.schedulePairingTimeout(context);
@@ -539,11 +553,23 @@ export class WhatsAppManager {
       catch (error) { console.error("[WHATSAPP][IDENTITY_STORE]", error.code || error.name); }
     };
     sock.ev.on("lid-mapping.update", ({ lid, pn }) => saveIdentityMapping(lid, pn));
+    const forwardLabelEvent = (event) => {
+      const observedAt = new Date();
+      context.labelEventWrites = context.labelEventWrites.then(() => {
+        if (currentGeneration !== this.generation || this.socket !== sock) return;
+        return this.onLabelEvent?.({ ...event, observedAt });
+      }).catch(error => console.error("[WHATSAPP][LABEL_EVENT]", error?.code || error?.name || "ERROR"));
+      return context.labelEventWrites;
+    };
     sock.ev.on("labels.edit", label => {
-      if (currentGeneration === this.generation) void this.onLabelEvent?.({ label });
+      if (validProviderLabelId(label?.id)) return forwardLabelEvent({ label });
     });
     sock.ev.on("labels.association", event => {
-      if (currentGeneration === this.generation) void this.onLabelEvent?.(event);
+      const association = event?.association;
+      if ((event?.type === "add" || event?.type === "remove") && association?.type === "label_jid"
+        && validProviderLabelId(association.labelId) && labelChatJid(association.chatId)) {
+        return forwardLabelEvent(event);
+      }
     });
     sock.ev.on("chats.phoneNumberShare", ({ lid, jid }) => saveIdentityMapping(lid, jid));
 
@@ -819,6 +845,9 @@ export class WhatsAppManager {
     if (generation !== this.generation) return;
     diag("CONNECTION_OPEN", { socketUserId: maskJid(socket.user?.id), socketUserLid: maskJid(socket.user?.lid) });
     console.log("[WHATSAPP] Conectado.");
+    if (this.onLabelEvent) void this.refreshChatLabels().catch(error => {
+      if (error.code !== "WHATSAPP_LABELS_UNAVAILABLE") console.error("[WHATSAPP][LABEL_REFRESH]", error.code || error.name);
+    });
   }
 
   async handleConnectionClose(context, lastDisconnect) {
@@ -885,6 +914,77 @@ export class WhatsAppManager {
     }
     if (failedGeneration !== this.generation) return;
     await this.setStatus(status, { phone: null, displayName: null, lastConnectedAt: null, lastDisconnectReason: reason });
+  }
+
+  isCurrentLabelContext(context) {
+    return this.status === "CONNECTED" && this.socketContext === context
+      && this.socket === context.socket && this.generation === context.generation;
+  }
+
+  requireLabelContext(method) {
+    if (this.status === "DRY_RUN") {
+      throw pairingError("MEK_DRY_RUN_BLOCKED", "A sincronização das etiquetas está desativada no modo de teste.");
+    }
+    const context = this.socketContext;
+    if (!context || !this.isCurrentLabelContext(context)) {
+      throw pairingError("WHATSAPP_NOT_CONNECTED", "Conecte o WhatsApp para sincronizar as etiquetas.");
+    }
+    if (typeof context.socket[method] !== "function" || !context.creds.myAppStateKeyId) {
+      throw pairingError("WHATSAPP_LABELS_UNAVAILABLE", "A sessão do WhatsApp ainda não disponibilizou a sincronização de etiquetas.");
+    }
+    return context;
+  }
+
+  async setChatLabel({ remoteJid, labelId, assigned } = {}) {
+    const jid = labelChatJid(remoteJid);
+    if (!jid || !validProviderLabelId(labelId) || typeof assigned !== "boolean") {
+      throw pairingError("WHATSAPP_LABEL_INVALID", "Informe uma conversa e a etiqueta original do WhatsApp.");
+    }
+    const method = assigned ? "addChatLabel" : "removeChatLabel";
+    const context = this.requireLabelContext(method);
+    const uncertain = () => pairingError("WHATSAPP_LABEL_PUSH_UNCERTAIN", "O WhatsApp não confirmou a alteração da etiqueta nesta sessão.");
+
+    try {
+      await context.socket[method](jid, labelId);
+    } catch (error) {
+      const status = extractStatusCode(error);
+      if (!this.isCurrentLabelContext(context) || status === 408 || status == null || status >= 500) throw uncertain();
+      throw pairingError("WHATSAPP_LABEL_PUSH_FAILED", "O WhatsApp recusou a alteração da etiqueta.");
+    }
+    if (!this.isCurrentLabelContext(context)) throw uncertain();
+    return { status: "SUBMITTED" };
+  }
+
+  async refreshChatLabels() {
+    const context = this.requireLabelContext("resyncAppState");
+    if (!context.chatLabelRefresh) {
+      const { socket } = context;
+      const refresh = async () => {
+        if (!this.isCurrentLabelContext(context)) {
+          throw pairingError("WHATSAPP_NOT_CONNECTED", "A sessão do WhatsApp mudou durante a sincronização.");
+        }
+        // Labels use the regular collection. Baileys resumes from the persisted
+        // version and emits the same edit/association events as live updates.
+        await socket.resyncAppState(["regular"], false);
+      };
+      context.chatLabelRefresh = Promise.resolve().then(async () => {
+        if (typeof socket.appStatePatchMutex?.mutex === "function") {
+          await socket.appStatePatchMutex.mutex(refresh);
+        } else {
+          await refresh();
+        }
+        await context.labelEventWrites;
+        if (!this.isCurrentLabelContext(context)) {
+          throw pairingError("WHATSAPP_NOT_CONNECTED", "A sessão do WhatsApp mudou durante a sincronização.");
+        }
+        return { status: "RESYNC_REQUESTED" };
+      }).catch((error) => {
+        context.chatLabelRefresh = null;
+        if (error.code === "WHATSAPP_NOT_CONNECTED") throw error;
+        throw pairingError("WHATSAPP_LABEL_REFRESH_FAILED", "Não foi possível solicitar as atualizações de etiquetas ao WhatsApp.");
+      });
+    }
+    return context.chatLabelRefresh;
   }
 
   async sendText({ remoteJid, text, messageId }) {

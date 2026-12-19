@@ -62,6 +62,10 @@
             <span class="conversation-visually-hidden">Buscar na lista de conversas</span>
             <input id="conversation-search" type="search" placeholder="Buscar pelo número ou mensagem" maxlength="100" autocomplete="off">
           </label>
+          <nav class="conversation-folders" aria-label="Pastas de conversas">
+            <ul id="conversation-folders" class="conversation-folder-list"></ul>
+          </nav>
+          <p id="conversation-folders-status" class="conversation-note" role="status"></p>
           <p id="conversation-list-status" class="conversation-note" role="status"></p>
         </div>
         <div class="conversation-list-scroll">
@@ -86,7 +90,7 @@
           </header>
           <div class="conversation-labels" id="conversation-labels" hidden>
             <ul id="conversation-label-list" aria-label="Etiquetas do cliente"></ul>
-            <button id="conversation-edit-labels" class="button button-secondary" type="button">Editar etiquetas</button>
+            <button id="conversation-edit-labels" class="button button-secondary" type="button">Etiquetas</button>
           </div>
           <div id="conversation-log" class="conversation-log" tabindex="0" aria-label="Histórico de mensagens">
             <button id="load-older-messages" class="button button-secondary conversation-message-more" type="button" hidden>Carregar mensagens anteriores</button>
@@ -116,24 +120,19 @@
   </main>
 
   <dialog id="conversation-label-dialog" class="conversation-dialog" aria-labelledby="conversation-label-title">
-    <form id="conversation-label-form">
-      <h2 id="conversation-label-title">Etiquetas do cliente</h2>
-      <fieldset id="conversation-label-options" class="conversation-label-options">
-        <legend class="conversation-visually-hidden">Etiquetas desta conta</legend>
-      </fieldset>
-      <p id="conversation-label-status" class="conversation-note" role="status"></p>
-      <div class="conversation-dialog-actions">
-        <button class="button button-secondary" id="conversation-label-cancel" type="button">Cancelar</button>
-        <button class="button button-primary" id="conversation-label-save" type="submit">Salvar etiquetas</button>
-      </div>
-    </form>
+    <h2 id="conversation-label-title">Etiquetas da conversa</h2>
+    <div id="conversation-label-options" class="conversation-label-options"></div>
+    <p id="conversation-label-status" class="conversation-note" role="status"></p>
     <form id="conversation-new-label-form" class="conversation-new-label">
       <label class="field">
         <span>Nova etiqueta desta conta</span>
         <input id="conversation-new-label" maxlength="80" required autocomplete="off">
       </label>
-      <button class="button button-secondary" id="conversation-new-label-save" type="submit">Criar etiqueta</button>
+      <button class="button button-secondary" id="conversation-new-label-save" type="submit">Criar e marcar</button>
     </form>
+    <div class="conversation-dialog-actions">
+      <button class="button button-secondary" id="conversation-label-cancel" type="button">Fechar</button>
+    </div>
   </dialog>
 
   <dialog id="conversation-new-dialog" class="conversation-dialog" aria-labelledby="conversation-new-title">

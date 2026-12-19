@@ -79,11 +79,13 @@ export class AccountRegistry {
         }),
       };
       this.entries.set(accountId, context);
+      let labelEvents = Promise.resolve();
       manager.onLabelEvent = event => {
-        if (context.retiring) return;
-        const action = event.label ? this.store.mirrorLabel(context, event)
-          : event.type === "add" ? this.store.mirrorLabelAssignment(context, event.association) : null;
-        return action?.catch(error => console.error("[ACCOUNTS][LABEL_SYNC]", error.code || error.name));
+        labelEvents = labelEvents.then(() => {
+          if (context.retiring || this.entries.get(accountId) !== context) return;
+          return event.label ? this.store.mirrorLabel(context,event) : this.store.mirrorLabelAssignment(context,event);
+        }).catch(error => console.error("[ACCOUNTS][LABEL_SYNC]", error.code || error.name));
+        return labelEvents;
       };
       context.worker = startOperationsWorker({
         store: operationsStore, ready: () => !context.retiring && this.ready(),

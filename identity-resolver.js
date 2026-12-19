@@ -142,8 +142,29 @@ export class IdentityResolver {
        FROM mek_customers old WHERE kept.account_id=$1 AND kept.id=$2 AND old.account_id=$1 AND old.id=$3`,
       [this.accountId, winnerId, oldId],
     );
-    const {rows: [tables]} = await client.query("SELECT to_regclass('mek_customer_labels') IS NOT NULL AS labels");
-    if (tables.labels) await client.query(
+    const {rows: [tables]} = await client.query(`SELECT to_regclass('mek_customer_labels') IS NOT NULL AS labels,
+      to_regclass('mek_customer_label_sync') IS NOT NULL AS label_sync`);
+    if (tables.label_sync) {
+      await client.query(`
+        INSERT INTO mek_customer_label_sync AS kept
+          (account_id,customer_id,label_id,active,local_active,sync_status,session_id,attempt_id,updated_at)
+        SELECT account_id,$2,label_id,active,local_active,sync_status,session_id,attempt_id,updated_at
+        FROM mek_customer_label_sync WHERE account_id=$1 AND customer_id=$3
+        ON CONFLICT (account_id,customer_id,label_id) DO UPDATE
+        SET active=EXCLUDED.active,local_active=EXCLUDED.local_active,sync_status=EXCLUDED.sync_status,
+          session_id=EXCLUDED.session_id,attempt_id=EXCLUDED.attempt_id,updated_at=EXCLUDED.updated_at
+        WHERE kept.updated_at<EXCLUDED.updated_at`,[this.accountId,winnerId,oldId]);
+      await client.query(`
+        INSERT INTO mek_customer_labels AS kept (account_id,customer_id,label_id,sync_status,updated_at)
+        SELECT account_id,$2,label_id,sync_status,updated_at FROM mek_customer_labels WHERE account_id=$1 AND customer_id=$3
+        ON CONFLICT (account_id,customer_id,label_id) DO UPDATE
+        SET sync_status=EXCLUDED.sync_status,updated_at=EXCLUDED.updated_at
+        WHERE kept.updated_at<EXCLUDED.updated_at`,[this.accountId,winnerId,oldId]);
+      await client.query(`
+        DELETE FROM mek_customer_labels l USING mek_customer_label_sync s
+        WHERE (l.account_id,l.customer_id,l.label_id)=(s.account_id,s.customer_id,s.label_id)
+          AND s.account_id=$1 AND s.customer_id=$2 AND NOT s.active AND l.updated_at<=s.updated_at`,[this.accountId,winnerId]);
+    } else if (tables.labels) await client.query(
       `INSERT INTO mek_customer_labels (account_id,customer_id,label_id)
        SELECT account_id,$2,label_id FROM mek_customer_labels WHERE account_id=$1 AND customer_id=$3
        ON CONFLICT DO NOTHING`,

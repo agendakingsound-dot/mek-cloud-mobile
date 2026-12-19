@@ -609,7 +609,7 @@ async function openAiProfile() {
     get("aiForm").reset();
     write(get("aiAccount"), account.name);
     get("aiEnabled").checked = aiProfile?.enabled === true;
-    get("mirrorWhatsAppLabels").checked = settings?.mirrorWhatsAppLabels === true;
+    get("mirrorWhatsAppLabels").checked = settings?.mirrorWhatsAppLabels !== false;
     for (const [name, id] of Object.entries(aiFields)) get(id).value = aiProfile?.[name] || "";
     notice("aiNotice", "");
     get("aiDialog").showModal();

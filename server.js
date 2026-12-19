@@ -10,7 +10,10 @@ import { AccountRegistry } from "./account-registry.js";
 import { accountsRouter } from "./accounts-routes.js";
 import { normalizePairingPhone } from "./whatsapp.js";
 import { generateRequestId, normalizePhone, phoneToJid } from "./message-store.js";
-import { getInboxConversation, isInboxConversationKey, isInboxCursor, listInboxConversations } from "./inbox-store.js";
+import {
+  getInboxConversation, isInboxConversationKey, isInboxCursor, listInboxConversations,
+  listInboxConversationLabels, listInboxLabels, setInboxConversationLabel,
+} from "./inbox-store.js";
 import { OutboundQueue } from "./outbound-queue.js";
 import { ensureOperationsSchema } from "./operations-store.js";
 import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
@@ -620,12 +623,28 @@ app.get("/api/admin/inbox/accounts", async (_req, res) => {
   }) });
 });
 
+const inboxLabelId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const inboxAccountId = /^[A-Za-z0-9_-]{1,64}$/;
+
+app.get("/api/admin/inbox/labels", async (req, res) => {
+  const filter = req.query.accountId ?? "all";
+  if (typeof filter !== "string" || !inboxAccountId.test(filter)) return res.status(400).json({ error:"INVALID_ACCOUNT" });
+  const visibleAccountIds = (await registry.store.list()).map(account => account.id);
+  if (filter !== "all" && !visibleAccountIds.includes(filter)) return res.status(404).json({ error:"ACCOUNT_NOT_FOUND" });
+  const accountIds = filter === "all" ? visibleAccountIds : [filter];
+  res.json(await listInboxLabels(pool,{accountIds,visibleAccountIds}));
+});
+
 app.get("/api/admin/inbox/conversations", async (req, res) => {
   const page = conversationPage(req.query, 40, isInboxCursor);
   const search = req.query.search ?? "";
   const filter = req.query.account ?? "all";
+  const rawLabels = req.query.labels ?? "";
+  const labelIds = typeof rawLabels === "string" && rawLabels.length <= 3699
+    ? [...new Set(rawLabels.split(",").filter(Boolean))] : null;
   if (!page || typeof search !== "string" || search.length > 100 ||
-      typeof filter !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(filter)) {
+      typeof filter !== "string" || !inboxAccountId.test(filter) ||
+      !labelIds || labelIds.some(id => !inboxLabelId.test(id))) {
     return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
   }
   try {
@@ -635,11 +654,38 @@ app.get("/api/admin/inbox/conversations", async (req, res) => {
       return res.status(404).json({ error: "ACCOUNT_NOT_FOUND" });
     }
     const accountIds = filter === "all" ? visibleAccountIds : [filter];
-    res.json(await listInboxConversations(pool, { ...page, accountIds, visibleAccountIds, search: search.trim() }));
+    res.json(await listInboxConversations(pool, { ...page, accountIds, visibleAccountIds, search: search.trim(), labelIds }));
   } catch (error) {
     console.error("[INBOX][LIST]", error.code || error.name);
     res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
   }
+});
+
+async function inboxLabelConversation(req,res,next) {
+  const key = req.params.key;
+  if (!isInboxConversationKey(key)) return res.status(400).json({ error:"INVALID_CONVERSATION_QUERY" });
+  const accountIds = (await registry.store.list()).map(row => row.id);
+  const conversation = await getInboxConversation(pool,{accountIds,key,limit:1});
+  if (!conversation) return res.status(404).json({ error:"CONVERSATION_NOT_FOUND" });
+  req.labelConversation = { accountIds,conversation };
+  next();
+}
+
+app.get("/api/admin/inbox/conversations/:key/labels", inboxLabelConversation, async (req,res) => {
+  res.json({ labels:await listInboxConversationLabels(pool,req.labelConversation) });
+});
+
+app.patch("/api/admin/inbox/conversations/:key/labels", inboxLabelConversation, async (req,res) => {
+  const { accountId,labelId,assigned } = req.body ?? {};
+  if (typeof accountId !== "string" || !inboxAccountId.test(accountId) ||
+      typeof labelId !== "string" || !inboxLabelId.test(labelId) || typeof assigned !== "boolean") {
+    return res.status(400).json({ error:"INVALID_LABEL" });
+  }
+  const { accountIds,conversation } = req.labelConversation;
+  if (!accountIds.includes(accountId)) return res.status(404).json({ error:"ACCOUNT_NOT_FOUND" });
+  const label = await setInboxConversationLabel(pool,{ accountId,labelId,assigned,conversation,context:registry.entries.get(accountId) });
+  if (!label) return res.status(404).json({ error:"LABEL_NOT_AVAILABLE" });
+  res.json({ label });
 });
 
 app.get("/api/admin/inbox/conversations/:key/messages", async (req, res) => {
