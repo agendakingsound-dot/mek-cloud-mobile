@@ -553,6 +553,14 @@ export class WhatsAppManager {
       catch (error) { console.error("[WHATSAPP][IDENTITY_STORE]", error.code || error.name); }
     };
     sock.ev.on("lid-mapping.update", ({ lid, pn }) => saveIdentityMapping(lid, pn));
+    const labelAccountId = this.messageStore?.accountId;
+    const logLabelEvent = labelAccountId && process.env.MEK_WA_LABEL_DIAGNOSTICS === labelAccountId
+      ? (event, fields = {}) => {
+        if (currentGeneration === this.generation && this.socket === sock) {
+          console.info(`[WHATSAPP][LABEL_DIAG] ${JSON.stringify({ accountId: labelAccountId, event, ...fields })}`);
+        }
+      }
+      : null;
     const forwardLabelEvent = (event) => {
       const observedAt = new Date();
       context.labelEventWrites = context.labelEventWrites.then(() => {
@@ -562,15 +570,19 @@ export class WhatsAppManager {
       return context.labelEventWrites;
     };
     sock.ev.on("labels.edit", label => {
+      logLabelEvent?.("labels.edit", { id: label?.id, name: label?.name, color: label?.color, deleted: label?.deleted });
       if (validProviderLabelId(label?.id)) return forwardLabelEvent({ label });
     });
     sock.ev.on("labels.association", event => {
       const association = event?.association;
+      logLabelEvent?.("labels.association", { labelId: association?.labelId,
+        chatId: maskJid(labelChatJid(association?.chatId)), type: event?.type, associationType: association?.type });
       if ((event?.type === "add" || event?.type === "remove") && association?.type === "label_jid"
         && validProviderLabelId(association.labelId) && labelChatJid(association.chatId)) {
         return forwardLabelEvent(event);
       }
     });
+    logLabelEvent?.("listeners.ready");
     sock.ev.on("chats.phoneNumberShare", ({ lid, jid }) => saveIdentityMapping(lid, jid));
 
     sock.ev.on("connection.update", async (update) => {
