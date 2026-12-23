@@ -56,9 +56,9 @@ export function createQuickReplyPicker({ root, textarea, popup, list, status, ge
       option.dataset.index = String(index);
       option.setAttribute("role", "option");
       const shortcut = document.createElement("strong");
-      shortcut.textContent = "/" + reply.shortcut;
+      shortcut.textContent = "/" + reply.shortcut + (reply.media ? " · Imagem" : "");
       const message = document.createElement("span");
-      message.textContent = reply.message;
+      message.textContent = reply.message || reply.media?.fileName || "";
       option.append(shortcut, message);
       return option;
     }));
@@ -75,7 +75,7 @@ export function createQuickReplyPicker({ root, textarea, popup, list, status, ge
       if (request !== controller) return;
       replies = result.filter(reply => typeof reply?.shortcut === "string" && typeof reply?.message === "string")
         .map(reply => ({ ...reply, shortcut: reply.shortcut.trim().replace(/^\/+/, "") }))
-        .filter(reply => reply.shortcut && reply.message.trim());
+        .filter(reply => reply.shortcut && (reply.message.trim() || reply.media?.type === "IMAGE"));
     } catch {
       if (request !== controller) return;
       failed = true;
@@ -107,11 +107,12 @@ export function createQuickReplyPicker({ root, textarea, popup, list, status, ge
       status.textContent = "O texto excede o limite desta mensagem.";
       return;
     }
+    const sender = accountId;
     close();
     textarea.value = text;
     textarea.focus();
     textarea.setSelectionRange(reply.message.length, reply.message.length);
-    onInsert();
+    onInsert(reply, sender);
   }
 
   function onKeyDown(event) {
@@ -141,4 +142,134 @@ export function createQuickReplyPicker({ root, textarea, popup, list, status, ge
   document.addEventListener("focusin", closeOutside);
 
   return { close, refresh, sync() { if (!popup.hidden && getAccount() !== accountId) refresh(); }, onKeyDown };
+}
+
+export function createQuickReplyMediaPreview({ image, status, load, onError }) {
+  let current = null;
+  let request = null;
+  let url = null;
+
+  function show(attachment) {
+    if (attachment === current) return;
+    request?.abort();
+    request = null;
+    if (url) URL.revokeObjectURL(url);
+    url = null;
+    image.removeAttribute("src");
+    image.hidden = true;
+    current = attachment;
+    status.textContent = "";
+    if (!attachment) return;
+
+    const controller = new AbortController();
+    request = controller;
+    status.textContent = "Carregando prévia…";
+    void loadImage(attachment, controller);
+  }
+
+  async function loadImage(attachment, controller) {
+    try {
+      const blob = await load(attachment, controller.signal);
+      if (request !== controller) return;
+      url = URL.createObjectURL(blob);
+      image.src = url;
+      image.hidden = false;
+      status.textContent = "";
+    } catch (error) {
+      if (request !== controller) return;
+      status.textContent = "Prévia indisponível.";
+      onError?.(attachment, error);
+    } finally {
+      if (request === controller) request = null;
+    }
+  }
+
+  image.addEventListener("error", () => {
+    if (image.hidden || !url) return;
+    image.hidden = true;
+    status.textContent = "Prévia indisponível.";
+  });
+
+  return { show };
+}
+
+export function quickReplyLink(message) {
+  const match = /https?:\/\/[^\s<>"']+/iu.exec(message);
+  if (!match) return null;
+  try {
+    const url = new URL(match[0].replace(/[),.!?;:]+$/u, ""));
+    return url.hostname && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function jpegDataUrl(value) {
+  const prefix = "data:image/jpeg;base64,";
+  if (typeof value !== "string" || !value.startsWith(prefix) || value.length > 350_000) return null;
+  const bytes = value.slice(prefix.length);
+  return bytes.length % 4 === 0 && /^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(bytes) ? value : null;
+}
+
+export function createQuickReplyLinkPreview({ card, image, domain, title, description, load, debounceMs = 350 }) {
+  let key = null;
+  let latestMessage = "";
+  let timer = null;
+  let request = null;
+
+  function clear() {
+    clearTimeout(timer);
+    timer = null;
+    request?.abort();
+    request = null;
+    key = null;
+    latestMessage = "";
+    card.hidden = true;
+    image.hidden = true;
+    image.removeAttribute("src");
+    domain.textContent = "";
+    title.textContent = "";
+    description.textContent = "";
+  }
+
+  async function fetchPreview(accountId, message) {
+    timer = null;
+    const controller = new AbortController();
+    request = controller;
+    try {
+      const preview = await load(accountId, message, controller.signal);
+      if (request !== controller || typeof preview?.domain !== "string" || !preview.domain) return;
+      domain.textContent = preview.domain;
+      title.textContent = typeof preview.title === "string" ? preview.title : "";
+      description.textContent = typeof preview.description === "string" ? preview.description : "";
+      const thumbnail = jpegDataUrl(preview.thumbnail);
+      if (thumbnail) {
+        image.src = thumbnail;
+        image.hidden = false;
+      }
+      card.hidden = false;
+    } catch {
+      // A mensagem continua editável e pronta para envio quando a prévia falha.
+    } finally {
+      if (request === controller) request = null;
+    }
+  }
+
+  function update(accountId, message) {
+    const url = accountId && quickReplyLink(message);
+    const next = url ? JSON.stringify([accountId, url]) : null;
+    if (next === key) {
+      latestMessage = message;
+      return;
+    }
+    clear();
+    if (!next) return;
+    key = next;
+    latestMessage = message;
+    timer = setTimeout(() => void fetchPreview(accountId, latestMessage), debounceMs);
+  }
+
+  image.addEventListener("error", () => { image.hidden = true; });
+
+  return { clear, update };
 }

@@ -1,9 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
-// rc14 can write quick replies, but does not emit their incoming app-state actions.
+// Baileys 7.0.2 can write quick replies, but does not emit their incoming app-state actions.
 const entry = import.meta.resolve("@whiskeysockets/baileys");
 const version = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8")).version;
-if (version !== "7.0.0-rc14") throw new Error("Revise a integração de respostas rápidas para esta versão do Baileys.");
+if (version !== "7.0.2") throw new Error("Revise a integração de respostas rápidas para esta versão do Baileys.");
 
 const decoder = new URL("./Utils/chat-utils.js", entry);
 const original = readFileSync(decoder, "utf8");

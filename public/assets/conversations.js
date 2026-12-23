@@ -1,7 +1,7 @@
 "use strict";
 
 import { accountCaption } from "./account-selection.js";
-import { createQuickReplyPicker } from "./conversation-quick-replies.js";
+import { createQuickReplyLinkPreview, createQuickReplyMediaPreview, createQuickReplyPicker, quickReplyLink } from "./conversation-quick-replies.js";
 
 const byId = (id) => document.getElementById(id);
 const ui = {
@@ -38,6 +38,12 @@ const ui = {
   assume: byId("conversation-assume"),
   replyAccount: byId("conversation-reply-account"),
   draft: byId("conversation-draft"),
+  draftAttachment: byId("conversation-draft-attachment"),
+  draftAttachmentImage: byId("conversation-draft-attachment-image"),
+  draftAttachmentName: byId("conversation-draft-attachment-name"),
+  draftAttachmentStatus: byId("conversation-draft-attachment-status"),
+  draftAttachmentRemove: byId("conversation-draft-attachment-remove"),
+  draftLinkPreviewRemove: byId("conversation-draft-link-preview-remove"),
   send: byId("conversation-send"),
   sendStatus: byId("conversation-send-status"),
   openNew: byId("open-new-conversation"),
@@ -63,6 +69,7 @@ const sessionKey = "mekAdminToken";
 const inbox = "/api/admin/inbox/conversations";
 const inboxAccounts = "/api/admin/inbox/accounts";
 const inboxLabels = "/api/admin/inbox/labels";
+const inboxQuickReplies = "/api/admin/inbox/quick-replies";
 const allAccounts = "all";
 const labelColors = [
   "#e27979", "#e5a143", "#d5ac38", "#9ab249", "#55ac6b", "#47a795", "#43a9b5",
@@ -141,6 +148,10 @@ const rejectedSendCodes = new Set([
   "INVALID_MESSAGE", "INVALID_MESSENGER_MESSAGE", "INVALID_PHONE_NUMBER", "INVALID_REQUEST_ID",
   "MEK_DRY_RUN_BLOCKED", "MESSENGER_REPLY_UNAVAILABLE",
 ]);
+const quickReplyMediaErrors = {
+  QUICK_REPLY_MEDIA_CHANGED: "A imagem mudou. Selecione a resposta rápida novamente para anexá-la.",
+  QUICK_REPLY_MEDIA_NOT_FOUND: "A imagem foi removida. Selecione outra resposta rápida para anexar um arquivo.",
+};
 const state = {
   token: "",
   session: 0,
@@ -172,10 +183,35 @@ const quickReplies = createQuickReplyPicker({
   getAccount: () => state.token && state.active && !ui.composer.hidden && !ui.draft.disabled ? ui.replyAccount.value : "",
   load: async (accountId, signal) => {
     const query = new URLSearchParams({ accountId });
-    const { quickReplies } = await request("/api/admin/inbox/quick-replies?" + query, { signal });
-    return quickReplies;
+    const { quickReplies } = await request(inboxQuickReplies + "?" + query, { signal });
+    return quickReplies.filter(reply => !reply.media || Boolean(replyTarget(state.active)?.inboxConversationKey &&
+      reply.media.type === "IMAGE" && /^[a-f0-9]{64}$/i.test(reply.media.sha256) &&
+      imageTypes.has(mimeName(reply.media.mimeType))));
   },
-  onInsert: updateDraft,
+  onInsert: insertQuickReply,
+});
+const draftMediaPreview = createQuickReplyMediaPreview({
+  image: ui.draftAttachmentImage,
+  status: ui.draftAttachmentStatus,
+  load: loadDraftMedia,
+  onError: (attachment, error) => {
+    const thread = state.active;
+    const draft = thread && state.drafts.get(thread.contact.key);
+    if (draft?.media === attachment && !draft.attempt && discardUnavailableDraftMedia(draft, error.code)) {
+      updateComposer();
+    }
+  },
+});
+const draftLinkPreview = createQuickReplyLinkPreview({
+  card: byId("conversation-draft-link-preview"),
+  image: byId("conversation-draft-link-preview-image"),
+  domain: byId("conversation-draft-link-preview-domain"),
+  title: byId("conversation-draft-link-preview-title"),
+  description: byId("conversation-draft-link-preview-description"),
+  load: async (accountId, message, signal) => {
+    const { preview } = await request(inboxQuickReplies + "/link-preview", { body: { accountId, message }, signal });
+    return preview;
+  },
 });
 
 function savedToken() {
@@ -236,6 +272,8 @@ async function request(path, options = {}) {
 function clearConversationState() {
   ++state.session;
   quickReplies.close();
+  draftMediaPreview.show(null);
+  draftLinkPreview.clear();
   state.accountRequest?.abort();
   state.accountRequest = null;
   state.accountsLoadedAt = 0;
@@ -646,9 +684,42 @@ async function loadConversations({ more = false, quiet = false } = {}) {
 
 function draftFor(key) {
   if (!state.drafts.has(key)) {
-    state.drafts.set(key, { text: "", attempt: null, sending: false, notice: "", tone: "" });
+    state.drafts.set(key, { text: "", media: null, linkPreviewAccountId: null, attempt: null, sending: false, notice: "", tone: "" });
   }
   return state.drafts.get(key);
+}
+
+function renderDraftMedia(attachment, sending = false) {
+  ui.draftAttachment.hidden = !attachment;
+  ui.draftAttachmentName.textContent = attachment ? downloadName(attachment.fileName, "IMAGE") : "";
+  ui.draftAttachmentRemove.disabled = sending;
+  draftMediaPreview.show(attachment);
+}
+
+async function loadDraftMedia(attachment, signal) {
+  const query = new URLSearchParams({ accountId: attachment.accountId, revision: attachment.revision });
+  const path = inboxQuickReplies + "/" + encodeURIComponent(attachment.id) + "/media?" + query;
+  const response = await request(path, { signal, raw: true });
+  const mime = mimeName(response.headers.get("Content-Type"));
+  if (!imageTypes.has(mime) || mime !== mimeName(attachment.mimeType)) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error("ATTACHMENT_TYPE_UNAVAILABLE");
+  }
+  return readAttachment(response, mime, attachmentLimit);
+}
+
+function discardUnavailableDraftMedia(draft, code) {
+  if (!Object.hasOwn(quickReplyMediaErrors, code)) return false;
+  draft.media = null;
+  draft.attempt = null;
+  draft.notice = quickReplyMediaErrors[code];
+  draft.tone = "error";
+  return true;
+}
+
+function wantsDraftLinkPreview(draft, target, accountId) {
+  return Boolean(!draft.media && target.inboxConversationKey && accountId &&
+    draft.linkPreviewAccountId === accountId && quickReplyLink(draft.text));
 }
 
 function updateComposer() {
@@ -658,20 +729,36 @@ function updateComposer() {
   ui.readonly.hidden = Boolean(target);
   if (!target) {
     quickReplies.close();
+    renderDraftMedia(null);
+    draftLinkPreview.clear();
     return;
   }
   const draft = draftFor(thread.contact.key);
   const accounts = draft.attempt
     ? [accountFor(draft.attempt.account.id) || draft.attempt.account] : eligibleReplyAccounts(thread, target);
   selectReplyAccount(thread, accounts, draft);
+  if (draft.media && (!target.inboxConversationKey || draft.media.accountId !== thread.replyAccountId)) {
+    draft.media = null;
+    draft.attempt = null;
+  }
+  if (draft.linkPreviewAccountId !== thread.replyAccountId || !target.inboxConversationKey) {
+    draft.linkPreviewAccountId = null;
+  }
   const unavailable = !accounts.some(account => account.id === thread.replyAccountId);
   const senderLocked = draft.sending || Boolean(draft.attempt);
   renderReplyOptions(thread, accounts, senderLocked);
   renderTakeover(thread, target, accounts, senderLocked);
   if (ui.draft.value !== draft.text) ui.draft.value = draft.text;
+  renderDraftMedia(draft.media, draft.sending);
+  const previewAccount = !draft.sending && ui.workspace.dataset.view === "thread" &&
+    wantsDraftLinkPreview(draft, target, thread.replyAccountId) ? thread.replyAccountId : "";
+  draftLinkPreview.update(previewAccount, draft.text);
+  ui.draftLinkPreviewRemove.disabled = Boolean(draft.attempt);
   ui.draft.maxLength = target.messenger ? 2000 : 4000;
+  ui.draft.required = !draft.media;
+  ui.draft.placeholder = draft.media ? "Adicione uma legenda, se quiser" : "Escreva uma mensagem ou digite /";
   ui.draft.disabled = draft.sending || (target.messenger && unavailable);
-  ui.send.disabled = draft.sending || unavailable || !draft.text.trim();
+  ui.send.disabled = draft.sending || unavailable || (!draft.media && !draft.text.trim());
   ui.send.textContent = draft.sending ? "Enviando…" : "Enviar";
   const queuedNote = !target.messenger && !unavailable && !accountFor(thread.replyAccountId)?.connected
     ? "Conta de envio offline. A mensagem entrará na fila." : "";
@@ -756,6 +843,8 @@ function openConversation(contact, focus = "title") {
 function releaseThread(thread) {
   if (!thread) return;
   quickReplies.close();
+  draftMediaPreview.show(null);
+  draftLinkPreview.clear();
   thread.request?.abort();
   thread.labelRequest?.abort();
   thread.imageObserver?.disconnect();
@@ -1393,13 +1482,22 @@ async function sendDraft() {
   const originalSession = state.session;
   const draft = draftFor(thread.contact.key);
   const message = draft.text.trim();
-  if (!message || draft.sending) return;
+  if ((!message && !draft.media) || draft.sending) return;
   if (!draft.attempt) {
     const account = eligibleReplyAccounts(thread, target).find(item => item.id === thread.replyAccountId);
     if (!account) return;
+    const media = draft.media;
+    if (media && (!destination.inboxConversationKey || media.accountId !== account.id)) {
+      updateComposer();
+      return;
+    }
     draft.attempt = {
       account, path: messenger ? "/api/admin/messages/messenger" : "/api/admin/messages/text",
-      body: { ...destination, message, requestId: requestId() },
+      body: {
+        ...destination, message, requestId: requestId(),
+        ...(media ? { quickReplyMediaId: media.id, quickReplyMediaRevision: media.revision } : {}),
+        ...(wantsDraftLinkPreview(draft, target, account.id) ? { quickReplyLinkPreview: true } : {}),
+      },
     };
   }
   const { account, path, body } = draft.attempt;
@@ -1418,23 +1516,29 @@ async function sendDraft() {
     const queued = !messenger && Object.hasOwn(queuedMessageStatuses, status);
     if (result.ok === false || status === "ERROR" || status === "FAILED") {
       const code = result.error || result.message?.error_code;
-      if (rejectedSendCodes.has(code)) draft.attempt = null;
-      draft.notice = sendErrors[code] || "O histórico registra uma falha neste envio.";
-      draft.tone = "error";
+      if (!discardUnavailableDraftMedia(draft, code)) {
+        if (rejectedSendCodes.has(code)) draft.attempt = null;
+        draft.notice = sendErrors[code] || "O histórico registra uma falha neste envio.";
+        draft.tone = "error";
+      }
     } else if ((messenger && status === "PENDING") || ["UNCERTAIN", "SEND_UNCONFIRMED"].includes(status)) {
       draft.notice = status === "PENDING" ? "Envio em processamento. Confira o histórico desta conversa."
         : "Envio sem confirmação. Confira o histórico desta conversa.";
     } else {
       draft.text = "";
+      draft.media = null;
+      draft.linkPreviewAccountId = null;
       draft.attempt = null;
       draft.notice = queued ? "Mensagem aceita na fila. Acompanhe o envio no histórico." : "Mensagem enviada.";
       draft.tone = "success";
     }
   } catch (error) {
     if (originalSession !== state.session) return;
-    if (rejectedSendCodes.has(error.code)) draft.attempt = null;
-    draft.notice = sendErrors[error.code] || "Não foi possível confirmar o envio. Confira o histórico ou tente novamente pela mesma conta.";
-    draft.tone = "error";
+    if (!discardUnavailableDraftMedia(draft, error.code)) {
+      if (rejectedSendCodes.has(error.code)) draft.attempt = null;
+      draft.notice = sendErrors[error.code] || "Não foi possível confirmar o envio. Confira o histórico ou tente novamente pela mesma conta.";
+      draft.tone = "error";
+    }
   } finally {
     if (originalSession === state.session) {
       draft.sending = false;
@@ -1554,6 +1658,7 @@ ui.moreConversations.addEventListener("click", () => void loadConversations({ mo
 ui.older.addEventListener("click", () => void loadMessages({ more: true }));
 ui.back.addEventListener("click", () => {
   quickReplies.close();
+  draftLinkPreview.clear();
   ui.messages.querySelectorAll("audio, video").forEach(node => node.pause());
   ui.workspace.dataset.view = "list";
   const selected = ui.list.querySelector('[aria-pressed="true"]');
@@ -1564,10 +1669,45 @@ function updateDraft() {
   const draft = draftFor(state.active.contact.key);
   if (draft.text.trim() !== ui.draft.value.trim()) draft.attempt = null;
   draft.text = ui.draft.value;
+  if (!draft.text.trim()) draft.linkPreviewAccountId = null;
   draft.notice = "";
   draft.tone = "";
   updateComposer();
 }
+function insertQuickReply(reply, accountId) {
+  const thread = state.active;
+  const target = replyTarget(thread);
+  if (!target || thread.replyAccountId !== accountId) return;
+  const draft = draftFor(thread.contact.key);
+  const media = reply.media;
+  draft.media = media && target.inboxConversationKey
+    ? { ...media, id: reply.id, accountId, revision: media.sha256 } : null;
+  draft.linkPreviewAccountId = !media && target.inboxConversationKey && quickReplyLink(reply.message) ? accountId : null;
+  draft.attempt = null;
+  updateDraft();
+}
+ui.draftAttachmentRemove.addEventListener("click", () => {
+  const thread = state.active;
+  if (!thread) return;
+  const draft = draftFor(thread.contact.key);
+  if (draft.sending || !draft.media) return;
+  draft.media = null;
+  draft.attempt = null;
+  draft.notice = "";
+  draft.tone = "";
+  updateComposer();
+  ui.draft.focus();
+});
+ui.draftLinkPreviewRemove.addEventListener("click", () => {
+  const thread = state.active;
+  if (!thread) return;
+  const draft = draftFor(thread.contact.key);
+  if (draft.sending || draft.attempt) return;
+  draft.linkPreviewAccountId = null;
+  draft.attempt = null;
+  updateComposer();
+  ui.draft.focus();
+});
 ui.draft.addEventListener("input", event => {
   updateDraft();
   if (!event.isComposing) quickReplies.refresh();

@@ -1011,7 +1011,15 @@ export class WhatsAppManager {
     return context.chatLabelRefresh;
   }
 
-  async sendText({ remoteJid, text, messageId }) {
+  sendText({ remoteJid, text, messageId, linkPreview = null }) {
+    return this.sendMessageContent(remoteJid, { text, linkPreview }, messageId);
+  }
+
+  sendImage({ remoteJid, text, messageId, bytes, mimeType }) {
+    return this.sendMessageContent(remoteJid, { image: bytes, mimetype: mimeType, caption: text || undefined }, messageId);
+  }
+
+  async sendMessageContent(remoteJid, content, messageId) {
     const socket = this.socket;
     if (this.status !== "CONNECTED" || !socket) {
       const error = new Error("WhatsApp não está conectado.");
@@ -1023,10 +1031,10 @@ export class WhatsAppManager {
       requestedRemoteJid: maskJid(remoteJid),
       socketUserId: maskJid(socket.user?.id),
       socketUserLid: maskJid(socket.user?.lid),
-      textLength: String(text || "").length,
+      textLength: String(content.text || content.caption || "").length,
     });
 
-    const result = await socket.sendMessage(remoteJid, { text }, messageId ? { messageId } : {});
+    const result = await socket.sendMessage(remoteJid, content, messageId ? { messageId } : {});
     const id = result?.key?.id;
     if (!id || (messageId && id !== messageId)) {
       const error = new Error("O WhatsApp não confirmou o identificador esperado para a mensagem.");

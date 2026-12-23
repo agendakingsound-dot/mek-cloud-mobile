@@ -8,7 +8,7 @@ import pg from "pg";
 import { ensureQuickRepliesSchema, listQuickReplies, saveWhatsAppQuickReply } from "../quick-replies.js";
 import { WhatsAppManager } from "../whatsapp.js";
 
-test("Baileys rc14 encaminha a resposta rápida da sessão sem enviar mensagens", async () => {
+test("Baileys encaminha a resposta rápida da sessão sem enviar mensagens", async () => {
   const writes = [];
   const socket = { ev: new EventEmitter() };
   const auth = {
@@ -62,7 +62,10 @@ test("PostgreSQL conserva o ID em edição, replay e reload, isolado pela conta 
   await saveWhatsAppQuickReply(db, "b", "s2", { ...reply, message: "Resposta de outra conta" });
   await saveWhatsAppQuickReply(db, "a", "s2", { ...reply, providerId: "200" });
   const [original] = await listQuickReplies(db, "a");
-  assert.deepEqual(await listQuickReplies(db, "a"), [{ id: original.id, shortcut: "dep", message: "Primeira versão" }]);
+  assert.deepEqual(await listQuickReplies(db, "a"), [{
+    id: original.id, shortcut: "dep", message: "Primeira versão",
+    media: null, mediaSyncStatus: "unavailable_from_provider",
+  }]);
   assert.equal((await listQuickReplies(db, "b"))[0].message, "Resposta de outra conta");
 
   const edited = { ...reply, providerTimestamp: "102", message: "Nova versão" };

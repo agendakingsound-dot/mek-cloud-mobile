@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createQuickReplyPicker } from "../public/assets/conversation-quick-replies.js";
+import { createQuickReplyLinkPreview, createQuickReplyMediaPreview, createQuickReplyPicker } from "../public/assets/conversation-quick-replies.js";
 
 class Element {
   children = [];
@@ -33,11 +33,14 @@ function fixture() {
   const status = new Element();
   root.append(textarea, popup);
   popup.append(list, status);
-  const view = { account: "wa01", document, textarea, popup, list, status, requests: [], inserted: [] };
+  const view = { account: "wa01", document, textarea, popup, list, status, requests: [], inserted: [], selected: [] };
   view.picker = createQuickReplyPicker({
     root, textarea, popup, list, status, getAccount: () => view.account,
     load: (account, signal) => new Promise(resolve => view.requests.push({ account, signal, resolve })),
-    onInsert: () => view.inserted.push(textarea.value),
+    onInsert: (reply, sender) => {
+      view.inserted.push(textarea.value);
+      view.selected.push({ reply, sender });
+    },
   });
   view.type = value => { textarea.value = value; view.picker.refresh(); };
   view.shortcuts = () => list.children.map(option => option.children[0].textContent);
@@ -124,4 +127,100 @@ test("mantém o comando se a resposta rápida exceder o limite do campo", async 
   assert.equal(view.textarea.value, "/");
   assert.equal(view.popup.hidden, false);
   assert.equal(view.status.textContent, "O texto excede o limite desta mensagem.");
+});
+
+test("indica imagem e seleciona resposta rápida sem legenda na conta atual", async () => {
+  const view = fixture();
+  const media = { type: "IMAGE", mimeType: "image/png", fileName: "tabela.png", sha256: "a".repeat(64) };
+  view.type("/tabela");
+  view.requests[0].resolve([{ id: "4", shortcut: "tabela", message: "", media }]);
+  await Promise.resolve();
+  assert.deepEqual(view.shortcuts(), ["/tabela · Imagem"]);
+  assert.equal(view.list.children[0].children[1].textContent, "tabela.png");
+  view.list.emit("click", view.list.children[0]);
+  assert.equal(view.textarea.value, "");
+  assert.deepEqual(view.selected, [{ reply: { id: "4", shortcut: "tabela", message: "", media }, sender: "wa01" }]);
+});
+
+test("cancela prévia anterior ao trocar anexo e revoga o blob na remoção", async () => {
+  const image = Object.assign(new Element(), { hidden: true });
+  const status = new Element();
+  const loads = [];
+  const preview = createQuickReplyMediaPreview({
+    image, status,
+    load: (attachment, signal) => new Promise(resolve => loads.push({ attachment, signal, resolve })),
+  });
+  preview.show({ id: "old", accountId: "wa01" });
+  preview.show({ id: "new", accountId: "wa02" });
+  assert.equal(loads[0].signal.aborted, true);
+  loads[0].resolve(new Blob(["imagem anterior"], { type: "image/png" }));
+  await Promise.resolve();
+  assert.equal(image.hidden, true);
+  loads[1].resolve(new Blob(["imagem atual"], { type: "image/png" }));
+  await Promise.resolve();
+  assert.equal(image.hidden, false);
+  const url = image.src;
+  assert.equal(await (await fetch(url)).text(), "imagem atual");
+  preview.show(null);
+  assert.equal(image.hidden, true);
+  await assert.rejects(fetch(url));
+});
+
+test("usa o rascunho mais recente e descarta a prévia quando muda o link ou a conta", async () => {
+  const card = Object.assign(new Element(), { hidden: true });
+  const image = Object.assign(new Element(), { hidden: true });
+  const domain = new Element();
+  const title = new Element();
+  const description = new Element();
+  const loads = [];
+  const ready = () => new Promise(resolve => setTimeout(resolve, 0));
+  const preview = createQuickReplyLinkPreview({
+    card, image, domain, title, description, debounceMs: 0,
+    load: (account, message, signal) => new Promise(resolve => loads.push({ account, message, signal, resolve })),
+  });
+  preview.update("wa01", "Original https://primeiro.example");
+  preview.update("wa01", "Editado https://primeiro.example");
+  await ready();
+  assert.deepEqual(loads.map(item => [item.account, item.message]), [["wa01", "Editado https://primeiro.example"]]);
+  preview.update("wa01", "Editei o início https://primeiro.example");
+  await ready();
+  assert.equal(loads.length, 1);
+  preview.update("wa02", "Novo https://atual.example");
+  assert.equal(loads[0].signal.aborted, true);
+  await ready();
+  loads[0].resolve({ domain: "primeiro.example", title: "Ignorada" });
+  await Promise.resolve();
+  assert.equal(card.hidden, true);
+  loads[1].resolve({ domain: "atual.example", title: "Página atual", description: "Descrição", thumbnail: "https://externo.example/image.jpg" });
+  await Promise.resolve();
+  assert.equal(card.hidden, false);
+  assert.deepEqual([domain.textContent, title.textContent, description.textContent], ["atual.example", "Página atual", "Descrição"]);
+  assert.equal(image.src, undefined);
+  assert.equal(image.hidden, true);
+  preview.update("wa02", "Mensagem sem URL");
+  assert.equal(card.hidden, true);
+});
+
+test("exibe apenas o JPEG embutido e cancela a prévia ao fechar", async () => {
+  const card = Object.assign(new Element(), { hidden: true });
+  const image = Object.assign(new Element(), { hidden: true });
+  const ready = () => new Promise(resolve => setTimeout(resolve, 0));
+  const loads = [];
+  const preview = createQuickReplyLinkPreview({
+    card, image, domain: new Element(), title: new Element(), description: new Element(), debounceMs: 0,
+    load: (account, message, signal) => new Promise(resolve => loads.push({ signal, resolve })),
+  });
+  preview.update("wa01", "https://exemplo.example");
+  await ready();
+  const thumbnail = "data:image/jpeg;base64,/9j/2Q==";
+  loads[0].resolve({ domain: "exemplo.example", thumbnail });
+  await Promise.resolve();
+  assert.equal(image.src, thumbnail);
+  assert.equal(image.hidden, false);
+  preview.update("wa01", "https://outro.example");
+  await ready();
+  preview.clear();
+  assert.equal(loads[1].signal.aborted, true);
+  assert.equal(card.hidden, true);
+  assert.equal(image.hidden, true);
 });

@@ -7,6 +7,7 @@
   <meta name="theme-color" content="#082c29">
   <title>Administração · MEK Cloud Mobile</title>
   <link rel="stylesheet" href="/assets/panel.css">
+  <link rel="stylesheet" href="/assets/admin-quick-replies.css">
   <script src="/assets/admin.js" type="module"></script>
 </head>
 <body>
@@ -81,6 +82,19 @@
         </dl>
         <p class="form-help" id="accountReplacementHint" hidden>Para retomar o número associado e cancelar a troca em andamento, use Reconectar número atual.</p>
         <p class="admin-notice" id="accountNotice" role="status" hidden></p>
+        <details class="admin-quick-replies" id="accountQuickReplies" hidden>
+          <summary>Respostas rápidas</summary>
+          <div class="admin-quick-replies-controls">
+            <label class="field">
+              <span>Buscar respostas</span>
+              <input type="search" id="quickReplySearch" maxlength="100" placeholder="Atalho ou texto">
+            </label>
+            <button type="button" class="button button-secondary" id="quickReplyRefresh">Atualizar respostas</button>
+          </div>
+          <p class="admin-notice" id="quickReplyNotice" role="status" hidden></p>
+          <p class="form-help" id="quickReplyEmpty" role="status" hidden></p>
+          <ul id="quickReplyList" aria-label="Respostas rápidas sincronizadas" hidden></ul>
+        </details>
         <details class="admin-outbox" id="outboxFailures">
           <summary>Falhas recentes de envio</summary>
           <p class="admin-notice" id="outboxNotice" role="status" hidden></p>
@@ -229,6 +243,23 @@
       <div class="admin-actions">
         <button class="button button-secondary" type="submit" value="cancel" autofocus>Cancelar</button>
         <button class="button button-danger" type="submit" value="disconnect">Limpar sessão</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="admin-dialog" id="quickReplyMediaDialog" aria-labelledby="quickReplyMediaTitle" aria-describedby="quickReplyMediaContext">
+    <form id="quickReplyMediaForm">
+      <h2 id="quickReplyMediaTitle">Imagem da resposta rápida</h2>
+      <p class="form-help" id="quickReplyMediaContext"></p>
+      <label class="field" id="quickReplyMediaFileField">
+        <span>Arquivo de imagem</span>
+        <input type="file" id="quickReplyMediaFile" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" aria-describedby="quickReplyMediaLimits">
+        <small class="form-help" id="quickReplyMediaLimits">JPG, PNG ou WebP, até 5 MiB.</small>
+      </label>
+      <p class="admin-notice" id="quickReplyMediaNotice" role="status" hidden></p>
+      <div class="admin-actions">
+        <button type="button" class="button button-secondary" id="quickReplyMediaCancel">Cancelar</button>
+        <button type="submit" class="button button-primary" id="quickReplyMediaSubmit">Salvar imagem</button>
       </div>
     </form>
   </dialog>

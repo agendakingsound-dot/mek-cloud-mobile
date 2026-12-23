@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { buffer } from "node:stream/consumers";
 import { generateMessageIDV2 } from "@whiskeysockets/baileys";
 import { parseIdentity } from "./identity-resolver.js";
 import { generateRequestId, MessageStore } from "./message-store.js";
+import { createMediaStorage } from "./media-storage.js";
+import { getQuickReplyMedia } from "./quick-replies.js";
+import { getQuickReplyLinkPreview, toWhatsAppLinkPreview } from "./quick-reply-link-preview.js";
 
 export async function ensureOutboundQueueSchema(pool) {
   await pool.query(
@@ -54,31 +58,38 @@ function canSend(account) {
     account.sessionId && account.messageStore && account.manager?.getPublicStatus().connected);
 }
 
-function sendWithDeadline(manager, input, timeout) {
+function sendWithDeadline(send, timeout) {
   let timer;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error("WHATSAPP_SEND_TIMEOUT")), timeout);
     timer.unref?.();
   });
-  return Promise.race([Promise.resolve().then(() => manager.sendText(input)), deadline])
+  return Promise.race([Promise.resolve().then(send), deadline])
     .finally(() => clearTimeout(timer));
 }
 
 export class OutboundQueue {
   constructor(pool, { getAccounts, onSent, maxAttempts = 4, retryDelayMs = 1000,
-    claimMs = 45000, sendTimeoutMs } = {}) {
+    claimMs = 45000, sendTimeoutMs, mediaStorage = createMediaStorage() } = {}) {
     if (typeof getAccounts !== "function") throw new TypeError("OUTBOUND_ACCOUNTS_REQUIRED");
     this.pool = pool;
     this.getAccounts = getAccounts;
     this.onSent = onSent;
+    this.mediaStorage = mediaStorage;
     this.maxAttempts = configurationNumber(maxAttempts, 1, 10);
     this.retryDelayMs = configurationNumber(retryDelayMs, 0, 60000);
     this.claimMs = configurationNumber(claimMs, 10, 900000);
     this.sendTimeoutMs = configurationNumber(sendTimeoutMs ?? Math.min(15000, this.claimMs - 1), 1, this.claimMs - 1);
   }
 
-  async enqueue({ accountId, requestId, phone, remoteJid, content, conversationId, allowFailover = false, requiredSessionId = null }) {
+  async enqueue({ accountId, requestId, phone, remoteJid, content, conversationId, allowFailover = false,
+    requiredSessionId = null, quickReplyMedia = null, quickReplyLinkPreview = false }) {
     const target = targetForQueue(phone, remoteJid, conversationId, requiredSessionId);
+    const sessionId = quickReplyMedia?.sessionId ?? target.requiredSessionId;
+    const messageType = quickReplyMedia ? "IMAGE" : "TEXT";
+    const details = quickReplyMedia ? {
+      quickReplyId: quickReplyMedia.id, quickReplyMediaRevision: quickReplyMedia.revision, caption: content,
+    } : quickReplyLinkPreview ? { quickReplyLinkPreview: true } : {};
     const store = new MessageStore(this.pool, { accountId });
     return store.identity.transaction(async client => {
       await store.identity.lock(client);
@@ -90,23 +101,49 @@ export class OutboundQueue {
         [accountId, requestId],
       );
       if (existing) {
-        const conflict = existing.direction !== "OUTBOUND" || existing.message_type !== "TEXT" ||
+        const conflict = existing.direction !== "OUTBOUND" || existing.message_type !== messageType ||
           existing.content !== content || existing.remote_jid !== target.remoteJid ||
-          (existing.dispatch_original_account_id && existing.dispatch_required_session_id !== target.requiredSessionId);
+          (existing.dispatch_original_account_id && existing.dispatch_required_session_id !== sessionId) ||
+          (quickReplyMedia && (existing.message_details?.quickReplyId !== quickReplyMedia.id ||
+            existing.message_details?.quickReplyMediaRevision !== quickReplyMedia.revision)) ||
+          (!quickReplyMedia && Boolean(existing.message_details?.quickReplyLinkPreview) !== quickReplyLinkPreview);
         return { message: existing, duplicate: true, conflict: Boolean(conflict) };
+      }
+
+      let file;
+      if (quickReplyMedia) {
+        const media = await getQuickReplyMedia(client, accountId, quickReplyMedia.id);
+        if (!media || media.sessionId !== sessionId) {
+          throw Object.assign(new Error("Anexo indisponível."), { code: "QUICK_REPLY_MEDIA_NOT_FOUND" });
+        }
+        if (media.sha256 !== quickReplyMedia.revision) {
+          throw Object.assign(new Error("Anexo atualizado."), { code: "QUICK_REPLY_MEDIA_CHANGED" });
+        }
+        if (!this.mediaStorage) throw Object.assign(new Error("Armazenamento indisponível."), { code: "MEDIA_STORAGE_UNAVAILABLE" });
+        file = await this.mediaStorage.put({ accountId, messageId: "quick-reply:" + quickReplyMedia.id,
+          mediaType: messageType, mimeType: media.mimeType, fileName: media.fileName, caption: content,
+          declaredSize: media.size, download: () => media.buffer });
       }
 
       const { rows: [inserted] } = await client.query(
         "INSERT INTO mek_whatsapp_messages" +
         " (account_id,session_id,request_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status," +
         "  crm_conversation_id,dispatch_original_account_id,dispatch_request_id,dispatch_required_session_id," +
-        "  dispatch_allow_failover,dispatch_next_at)" +
-        " SELECT a.id,COALESCE(a.pending_session_id,a.session_id),$2,'OUTBOUND',$3,$4,'TEXT',$5,$6,'PENDING'," +
-        "  $7,a.id,$8,$9,$10,now() FROM mek_accounts a WHERE a.id=$1 RETURNING *",
+        "  dispatch_allow_failover,dispatch_next_at,message_details)" +
+        " SELECT a.id,COALESCE(a.pending_session_id,a.session_id),$2,'OUTBOUND',$3,$4,$11,$5,$6,'PENDING'," +
+        "  $7,a.id,$8,$9,$10,now(),$12::jsonb FROM mek_accounts a WHERE a.id=$1" +
+        " AND (NOT $13::boolean OR (a.session_id=$9 AND a.pending_session_id IS NULL)) RETURNING *",
         [accountId, generateRequestId(), target.remoteJid, target.phone, content, generateMessageIDV2(),
-          target.conversationId, requestId, target.requiredSessionId, allowFailover === true && Boolean(target.phone)],
+          target.conversationId, requestId, sessionId, !quickReplyMedia && allowFailover === true && Boolean(target.phone),
+          messageType, JSON.stringify(details), Boolean(quickReplyMedia)],
       );
-      if (!inserted) throw Object.assign(new Error("Conta indisponível."), { code: "ACCOUNT_NOT_FOUND" });
+      if (!inserted) throw Object.assign(new Error("Conta indisponível."),
+        { code: quickReplyMedia ? "QUICK_REPLY_MEDIA_NOT_FOUND" : "ACCOUNT_NOT_FOUND" });
+
+      if (file) await client.query(`INSERT INTO mek_message_media
+        (account_id,message_id,object_key,mime_type,file_name,size,caption,media_type,sha256)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [accountId, inserted.id, file.objectKey, file.mimeType, file.fileName, file.size, file.caption, file.mediaType, file.sha256]);
 
       const message = await store.linkMessageIdentityWithClient(client, inserted.id, target.remoteJid, target);
       return { message: message || inserted, duplicate: false, conflict: false };
@@ -226,6 +263,28 @@ export class OutboundQueue {
       await this.expireClaims(row.id);
       return this.retry(row, "WHATSAPP_NOT_CONNECTED");
     }
+    let send;
+    const input = { remoteJid: prepared.remote_jid, text: prepared.content, messageId: prepared.whatsapp_message_id };
+    if (prepared.message_type === "IMAGE") {
+      const { rows: [file] } = await this.pool.query(`SELECT object_key,mime_type,size FROM mek_message_media
+        WHERE account_id=$1 AND message_id=$2 AND media_type='IMAGE'`, [prepared.account_id, prepared.id]);
+      const image = file && await this.mediaStorage?.open(prepared.account_id, file.object_key);
+      if (!image || image.size !== file.size) {
+        image?.stream.destroy();
+        return this.finish(prepared, "FAILED", "QUICK_REPLY_MEDIA_NOT_FOUND", "MEDIA_UNAVAILABLE");
+      }
+      let bytes;
+      try { bytes = await buffer(image.stream); }
+      catch { return this.finish(prepared, "FAILED", "QUICK_REPLY_MEDIA_NOT_FOUND", "MEDIA_UNAVAILABLE"); }
+      if (bytes.length !== file.size) return this.finish(prepared, "FAILED", "QUICK_REPLY_MEDIA_NOT_FOUND", "MEDIA_UNAVAILABLE");
+      send = () => account.manager.sendImage({ ...input, bytes, mimeType: file.mime_type });
+    } else {
+      if (prepared.message_details?.quickReplyLinkPreview) {
+        input.linkPreview = toWhatsAppLinkPreview(await getQuickReplyLinkPreview(prepared.content));
+      }
+      send = () => account.manager.sendText(input);
+    }
+
     const remainingMs = prepared.dispatch_claim_until.getTime() - Date.now();
     if (remainingMs <= 0) {
       return this.finish(prepared, "SEND_UNCONFIRMED", "SEND_UNCONFIRMED", "CLAIM_EXPIRED");
@@ -234,9 +293,7 @@ export class OutboundQueue {
 
     let result;
     try {
-      result = await sendWithDeadline(account.manager, {
-        remoteJid: prepared.remote_jid, text: prepared.content, messageId: prepared.whatsapp_message_id,
-      }, Math.min(this.sendTimeoutMs, remainingMs));
+      result = await sendWithDeadline(send, Math.min(this.sendTimeoutMs, remainingMs));
       if (result?.id !== prepared.whatsapp_message_id) throw new Error("WHATSAPP_MESSAGE_ID_UNCONFIRMED");
     } catch (error) {
       if (error?.code === "WHATSAPP_NOT_CONNECTED") {

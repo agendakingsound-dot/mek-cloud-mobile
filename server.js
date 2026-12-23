@@ -19,7 +19,9 @@ import { ensureOperationsSchema } from "./operations-store.js";
 import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
 import { operationsRouter } from "./operations-routes.js";
 import { automationRoutes } from "./automation-routes.js";
-import { listQuickReplies } from "./quick-replies.js";
+import { getQuickReplyMedia, listQuickReplies, MAX_QUICK_REPLY_MEDIA_BYTES, removeQuickReplyMedia,
+  replaceQuickReplyMedia } from "./quick-replies.js";
+import { getQuickReplyLinkPreview } from "./quick-reply-link-preview.js";
 
 const app = express();
 const { version: VERSION } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -396,11 +398,12 @@ async function recordOutboundEvent(account, message, sendResult, requestId) {
   }).catch(error => console.error("[AUTOMATIONS][OUTBOUND_EVENT]", error.code || error.name));
 }
 
-async function enqueueAdminText(req, res, requestId, target, content) {
+async function enqueueAdminText(req, res, requestId, target, content, { quickReplyMedia, quickReplyLinkPreview } = {}) {
   try {
     const queued = await outbox.enqueue({
       accountId: req.mekAccount.id, requestId, content, ...target,
       allowFailover: Boolean(target.conversationId && target.phone),
+      quickReplyMedia, quickReplyLinkPreview,
     });
     if (queued.conflict) return res.status(409).json({ ok: false, requestId, error: "REQUEST_ID_CONFLICT" });
     let message = queued.message;
@@ -418,6 +421,9 @@ async function enqueueAdminText(req, res, requestId, target, content) {
         conversation_id: message.crm_conversation_id },
     });
   } catch (error) {
+    if (["QUICK_REPLY_MEDIA_NOT_FOUND", "QUICK_REPLY_MEDIA_CHANGED"].includes(error.code)) {
+      return res.status(409).json({ ok: false, requestId, error: error.code });
+    }
     console.error("[OUTBOX][ENQUEUE]", error.code || error.name);
     res.status(503).json({ ok: false, requestId, error: "MESSAGE_STORE_UNAVAILABLE" });
   }
@@ -434,8 +440,20 @@ async function sendTextMessage(req, res) {
   }
 
   const text = String(req.body?.message || req.body?.text || "").trim();
+  const sharedKey = req.body?.inboxConversationKey;
+  const imageId = req.body?.quickReplyMediaId;
+  const imageRevision = req.body?.quickReplyMediaRevision;
+  const preview = admin && sharedKey !== undefined && req.body?.quickReplyLinkPreview === true;
+  let quickReplyMedia;
+  if (admin && (imageId !== undefined || imageRevision !== undefined)) {
+    if (sharedKey === undefined || req.mekAccount.provider !== "BAILEYS" || !req.mekAccount.sessionId ||
+        !databaseIdCursor(imageId) || !validQuickReplyRevision(imageRevision)) {
+      return res.status(400).json({ error: "INVALID_QUICK_REPLY_MEDIA" });
+    }
+    quickReplyMedia = { id: imageId, revision: imageRevision, sessionId: req.mekAccount.sessionId };
+  }
 
-  if (!text || text.length > 4000) {
+  if ((!text && !quickReplyMedia) || text.length > 4000) {
     return res.status(400).json({
       error: "INVALID_MESSAGE",
       message: "A mensagem deve conter entre 1 e 4000 caracteres.",
@@ -451,7 +469,6 @@ async function sendTextMessage(req, res) {
     return res.status(400).json({ error: "INVALID_REQUEST_ID" });
   }
 
-  const sharedKey = req.body?.inboxConversationKey;
   const localKey = req.body?.conversationKey;
   if (admin && (sharedKey !== undefined || typeof localKey === "string")) {
     const selected = req.mekAccount;
@@ -477,7 +494,8 @@ async function sendTextMessage(req, res) {
       return res.status(400).json({ error: "INVALID_PHONE_NUMBER" });
     }
   }
-  if (admin) return enqueueAdminText(req, res, requestId, target, text);
+  if (admin) return enqueueAdminText(req, res, requestId, target, text,
+    { quickReplyMedia, quickReplyLinkPreview: preview && !quickReplyMedia });
   const { phone, remoteJid } = target;
   const messageId = generateMessageIDV2();
   let reservation;
@@ -626,13 +644,66 @@ app.get("/api/admin/inbox/accounts", async (_req, res) => {
 
 const inboxLabelId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const inboxAccountId = /^[A-Za-z0-9_-]{1,64}$/;
+const validQuickReplyRevision = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const validInboxAccount = value => typeof value === "string" && inboxAccountId.test(value);
 
 app.get("/api/admin/inbox/quick-replies", async (req, res) => {
   const { accountId } = req.query;
-  if (typeof accountId !== "string" || !inboxAccountId.test(accountId)) {
+  if (!validInboxAccount(accountId)) {
     return res.status(400).json({ error: "INVALID_ACCOUNT" });
   }
   res.json({ quickReplies: await listQuickReplies(pool, accountId) });
+});
+
+app.post("/api/admin/inbox/quick-replies/link-preview", sensitive("quick-reply-preview", 18), async (req, res) => {
+  const { accountId, message } = req.body ?? {};
+  if (!validInboxAccount(accountId) || typeof message !== "string" || message.length > 4000) {
+    return res.status(400).json({ error: "INVALID_QUICK_REPLY_PREVIEW" });
+  }
+  res.json({ preview: await getQuickReplyLinkPreview(message) });
+});
+
+function quickReplyMediaRoute(req, res, next) {
+  if (!validInboxAccount(req.query.accountId) || !databaseIdCursor(req.params.id)) {
+    return res.status(400).json({ error: "INVALID_QUICK_REPLY_MEDIA" });
+  }
+  next();
+}
+
+const quickReplyMediaPath = "/api/admin/inbox/quick-replies/:id/media";
+const quickReplyImageTypes = ["image/jpeg", "image/png", "image/webp"];
+app.get(quickReplyMediaPath, quickReplyMediaRoute, async (req, res) => {
+  const { accountId, revision } = req.query;
+  if (revision !== undefined && !validQuickReplyRevision(revision)) {
+    return res.status(400).json({ error: "INVALID_QUICK_REPLY_MEDIA" });
+  }
+  const media = await getQuickReplyMedia(pool, accountId, req.params.id);
+  if (!media) return res.status(404).json({ error: "QUICK_REPLY_MEDIA_NOT_FOUND" });
+  if (revision && revision !== media.sha256) return res.status(409).json({ error: "QUICK_REPLY_MEDIA_CHANGED" });
+  res.set("X-Content-Type-Options", "nosniff").type(media.mimeType).send(media.buffer);
+});
+
+app.put(quickReplyMediaPath, quickReplyMediaRoute, sensitive("quick-reply-media", 15),
+  express.raw({ type: quickReplyImageTypes, limit: MAX_QUICK_REPLY_MEDIA_BYTES, inflate: false }), async (req, res) => {
+    const mimeType = req.is(quickReplyImageTypes);
+    if (!mimeType || !Buffer.isBuffer(req.body)) return res.status(415).json({ error: "INVALID_QUICK_REPLY_MEDIA" });
+    let fileName;
+    try { fileName = decodeURIComponent(req.get("X-File-Name") || ""); } catch { /* Use the default filename. */ }
+    try {
+      const quickReply = await replaceQuickReplyMedia(pool, req.query.accountId, req.params.id,
+        { buffer: req.body, mimeType, fileName });
+      if (!quickReply) return res.status(404).json({ error: "QUICK_REPLY_MEDIA_NOT_FOUND" });
+      res.json({ quickReply });
+    } catch (error) {
+      if (![400, 413, 415].includes(error.status)) throw error;
+      res.status(error.status).json({ error: error.code });
+    }
+  });
+
+app.delete(quickReplyMediaPath, quickReplyMediaRoute, sensitive("quick-reply-media", 15), async (req, res) => {
+  const quickReply = await removeQuickReplyMedia(pool, req.query.accountId, req.params.id);
+  if (!quickReply) return res.status(404).json({ error: "QUICK_REPLY_MEDIA_NOT_FOUND" });
+  res.json({ quickReply });
 });
 
 app.get("/api/admin/inbox/labels", async (req, res) => {

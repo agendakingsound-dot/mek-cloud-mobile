@@ -17,7 +17,7 @@ COPY server.js db.js auth-store.js whatsapp.js message-store.js identity-resolve
 COPY automation-model.js automation-store.js automation-worker.js automation-routes.js ./
 COPY bulk-audience.js bulk-campaigns.js ./
 COPY media-storage.js whatsapp-message.js inbox-store.js outbound-queue.js ./
-COPY quick-replies.js ./
+COPY quick-replies.js quick-reply-link-preview.js ./
 COPY public ./public
 COPY test ./test
 

@@ -1,4 +1,5 @@
 import { accountCaption, accountHeaders, renderAccountSelect, selectAccount, selectedAccountId } from "./account-selection.js";
+import { createQuickReplyMedia } from "./admin-quick-replies.js";
 
 const tokenKey = "mekAdminToken";
 const get = (id) => document.getElementById(id);
@@ -26,6 +27,12 @@ let accountsPolledAt = 0;
 let outboxPolledAt = 0;
 let outboxRequest = 0;
 let outboxRetry = null;
+
+const quickReplyMedia = createQuickReplyMedia({
+  panel: get("accountQuickReplies"),
+  dialog: get("quickReplyMediaDialog"),
+  onUnauthorized: () => endAccess("O acesso expirou. Entre novamente para gerenciar as respostas rápidas.", "error"),
+});
 
 const dateTime = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" });
 const numberFormat = new Intl.NumberFormat("pt-BR");
@@ -270,6 +277,7 @@ function endAccess(message, tone = "neutral") {
   state.pairNewNumber = false;
   state.accounts = [];
   state.aiSettings = null;
+  quickReplyMedia.setContext(null);
   accountsPolledAt = 0;
   outboxPolledAt = 0;
   outboxRetry = null;
@@ -522,6 +530,9 @@ async function retryOutboxFailure(id) {
 
 function renderAccountDetails() {
   const account = activeAccount();
+  quickReplyMedia.setContext(state.authorized && account?.provider === "BAILEYS"
+    ? { id: account.id, caption: accountCaption(account), token: state.token }
+    : null);
   const updating = state.accountAction || Boolean(state.action);
   get("accountSelect").disabled = updating || !state.accounts.length;
   get("accountNew").disabled = updating;

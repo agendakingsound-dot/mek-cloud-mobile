@@ -106,6 +106,23 @@
               <span>Enviar por</span>
               <select id="conversation-reply-account"></select>
             </label>
+            <div id="conversation-draft-attachment" class="conversation-draft-attachment" aria-label="Imagem anexada" hidden>
+              <img id="conversation-draft-attachment-image" alt="Prévia da imagem anexada" decoding="async" hidden>
+              <div class="conversation-draft-attachment-info">
+                <strong id="conversation-draft-attachment-name"></strong>
+                <p id="conversation-draft-attachment-status" class="conversation-note" role="status"></p>
+              </div>
+              <button id="conversation-draft-attachment-remove" type="button" class="button button-secondary">Remover imagem</button>
+            </div>
+            <div id="conversation-draft-link-preview" class="conversation-draft-attachment" aria-label="Prévia do link" hidden>
+              <img id="conversation-draft-link-preview-image" alt="" decoding="async" hidden>
+              <div class="conversation-draft-attachment-info">
+                <strong id="conversation-draft-link-preview-title"></strong>
+                <span id="conversation-draft-link-preview-domain" class="conversation-draft-link-domain"></span>
+                <p id="conversation-draft-link-preview-description" class="conversation-note conversation-draft-link-description"></p>
+              </div>
+              <button id="conversation-draft-link-preview-remove" type="button" class="button button-secondary">Remover prévia</button>
+            </div>
             <div id="conversation-draft-area" class="conversation-draft-area">
               <label class="field">
                 <span class="conversation-visually-hidden">Mensagem</span>
