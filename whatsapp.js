@@ -1011,8 +1011,9 @@ export class WhatsAppManager {
     return context.chatLabelRefresh;
   }
 
-  sendText({ remoteJid, text, messageId, linkPreview = null }) {
-    return this.sendMessageContent(remoteJid, { text, linkPreview }, messageId);
+  sendText({ remoteJid, text, messageId, linkPreview }) {
+    const content = linkPreview === undefined ? { text } : { text, linkPreview };
+    return this.sendMessageContent(remoteJid, content, messageId);
   }
 
   sendImage({ remoteJid, text, messageId, bytes, mimeType }) {

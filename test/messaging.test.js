@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { createCipheriv } from "node:crypto";
+import { readFile, unlink } from "node:fs/promises";
 import test from "node:test";
-import { getMediaKeys } from "@whiskeysockets/baileys";
+import { encryptedStream } from "@whiskeysockets/baileys";
 import { Agent } from "undici";
 import { normalizePhone, phoneToJid } from "../message-store.js";
 import { WhatsAppManager } from "../whatsapp.js";
@@ -125,11 +125,10 @@ test("histórico de mensagens recebidas diferencia número de telefone de LID", 
 test("histórico próprio usa a hora do provedor e reserva o download Baileys até o armazenamento pedir", async t => {
   const records = [];
   const remoteJid = "12025550112@s.whatsapp.net";
-  const key = Buffer.alloc(32, 6);
-  const { cipherKey, iv } = await getMediaKeys(key, "image");
-  const encrypt = createCipheriv("aes-256-cbc", cipherKey, iv);
   const sample = Buffer.from("anexo de teste");
-  const body = Buffer.concat([encrypt.update(sample), encrypt.final(), Buffer.alloc(10)]);
+  const { mediaKey, encFilePath, fileSha256, fileEncSha256, fileLength } = await encryptedStream(sample, "image");
+  t.after(() => unlink(encFilePath));
+  const body = await readFile(encFilePath);
   let response = "normal";
   const transport = t.mock.method(Agent.prototype, "dispatch", (options, handler) => {
     assert.equal(String(options.origin), "https://mmg.whatsapp.net");
@@ -150,7 +149,8 @@ test("histórico próprio usa a hora do provedor e reserva o download Baileys at
   const { handlers } = await connectedManager({}, {
     recordInbound: async (record) => { records.push(record); },
   });
-  const image = { ephemeralMessage: { message: { imageMessage: { mediaKey: key, directPath: "/v/fixture",
+  const image = { ephemeralMessage: { message: { imageMessage: { mediaKey, fileSha256, fileEncSha256,
+    fileLength, directPath: "/v/fixture",
     mimetype: "image/jpeg", caption: "Legenda" } } } };
   const packet = { key: { id: "history-native-outbound", fromMe: true, remoteJid },
     message: image, messageTimestamp: 1760000000, pushName: "Nome próprio" };
@@ -177,7 +177,7 @@ test("histórico próprio usa a hora do provedor e reserva o download Baileys at
   await assert.rejects(record.media.download(signal), /fixture-cancelled/);
   assert.equal(transport.mock.callCount(), 1);
   response = "redirect";
-  await assert.rejects(record.media.download(), error => error.cause?.message === "WHATSAPP_MEDIA_ORIGIN_BLOCKED");
+  await assert.rejects(record.media.download(), /Media redirect is not allowed/);
   assert.equal(transport.mock.callCount(), 2);
   response = "stall";
   const controller = new AbortController();
