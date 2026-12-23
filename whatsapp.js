@@ -13,6 +13,7 @@ import QRCode from "qrcode";
 import { Agent } from "undici";
 import { MAX_MEDIA_BYTES } from "./media-storage.js";
 import { extractMessageContent, providerMessageTime, safeWhatsAppMediaUrl } from "./whatsapp-message.js";
+import { saveWhatsAppQuickReply } from "./quick-replies.js";
 
 const logger = pino({ level: "silent" });
 // A versão incluída no Baileys rc14 recebe 405 antes do QR. Esta revisão foi
@@ -583,6 +584,17 @@ export class WhatsAppManager {
       }
     });
     logLabelEvent?.("listeners.ready");
+    if (labelAccountId && this.authStore.sessionId) {
+      let pendingQuickReply = Promise.resolve();
+      sock.ev.on("quick-replies.update", (event) => {
+        pendingQuickReply = pendingQuickReply.then(() => {
+          if (currentGeneration === this.generation && this.socket === sock) {
+            return saveWhatsAppQuickReply(this.pool, labelAccountId, this.authStore.sessionId, event);
+          }
+        }).catch(error => console.error("[WHATSAPP][QUICK_REPLY]", error?.code || error?.name || "ERROR"));
+        return pendingQuickReply;
+      });
+    }
     sock.ev.on("chats.phoneNumberShare", ({ lid, jid }) => saveIdentityMapping(lid, jid));
 
     sock.ev.on("connection.update", async (update) => {

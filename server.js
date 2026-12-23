@@ -19,6 +19,7 @@ import { ensureOperationsSchema } from "./operations-store.js";
 import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js";
 import { operationsRouter } from "./operations-routes.js";
 import { automationRoutes } from "./automation-routes.js";
+import { listQuickReplies } from "./quick-replies.js";
 
 const app = express();
 const { version: VERSION } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -625,6 +626,14 @@ app.get("/api/admin/inbox/accounts", async (_req, res) => {
 
 const inboxLabelId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const inboxAccountId = /^[A-Za-z0-9_-]{1,64}$/;
+
+app.get("/api/admin/inbox/quick-replies", async (req, res) => {
+  const { accountId } = req.query;
+  if (typeof accountId !== "string" || !inboxAccountId.test(accountId)) {
+    return res.status(400).json({ error: "INVALID_ACCOUNT" });
+  }
+  res.json({ quickReplies: await listQuickReplies(pool, accountId) });
+});
 
 app.get("/api/admin/inbox/labels", async (req, res) => {
   const filter = req.query.accountId ?? "all";

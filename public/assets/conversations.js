@@ -1,6 +1,7 @@
 "use strict";
 
 import { accountCaption } from "./account-selection.js";
+import { createQuickReplyPicker } from "./conversation-quick-replies.js";
 
 const byId = (id) => document.getElementById(id);
 const ui = {
@@ -162,6 +163,20 @@ const state = {
   foldersLoadedAt: 0,
 };
 let authAttempt = 0;
+const quickReplies = createQuickReplyPicker({
+  root: byId("conversation-draft-area"),
+  textarea: ui.draft,
+  popup: byId("conversation-quick-replies"),
+  list: byId("conversation-quick-reply-list"),
+  status: byId("conversation-quick-reply-status"),
+  getAccount: () => state.token && state.active && !ui.composer.hidden && !ui.draft.disabled ? ui.replyAccount.value : "",
+  load: async (accountId, signal) => {
+    const query = new URLSearchParams({ accountId });
+    const { quickReplies } = await request("/api/admin/inbox/quick-replies?" + query, { signal });
+    return quickReplies;
+  },
+  onInsert: updateDraft,
+});
 
 function savedToken() {
   try { return sessionStorage.getItem(sessionKey) || ""; }
@@ -220,6 +235,7 @@ async function request(path, options = {}) {
 
 function clearConversationState() {
   ++state.session;
+  quickReplies.close();
   state.accountRequest?.abort();
   state.accountRequest = null;
   state.accountsLoadedAt = 0;
@@ -640,7 +656,10 @@ function updateComposer() {
   const target = replyTarget(thread);
   ui.composer.hidden = !target;
   ui.readonly.hidden = Boolean(target);
-  if (!target) return;
+  if (!target) {
+    quickReplies.close();
+    return;
+  }
   const draft = draftFor(thread.contact.key);
   const accounts = draft.attempt
     ? [accountFor(draft.attempt.account.id) || draft.attempt.account] : eligibleReplyAccounts(thread, target);
@@ -661,6 +680,7 @@ function updateComposer() {
     : accounts.length ? "Escolha a conta para continuar o envio."
       : "Nenhuma conta elegível está disponível para este envio.";
   note(ui.sendStatus, draft.notice || (unavailable ? unavailableNote : queuedNote), draft.tone);
+  quickReplies.sync();
 }
 
 function renderTakeover(thread, target, accounts, sending) {
@@ -735,6 +755,7 @@ function openConversation(contact, focus = "title") {
 
 function releaseThread(thread) {
   if (!thread) return;
+  quickReplies.close();
   thread.request?.abort();
   thread.labelRequest?.abort();
   thread.imageObserver?.disconnect();
@@ -1532,12 +1553,13 @@ ui.list.addEventListener("click", (event) => {
 ui.moreConversations.addEventListener("click", () => void loadConversations({ more: true }));
 ui.older.addEventListener("click", () => void loadMessages({ more: true }));
 ui.back.addEventListener("click", () => {
+  quickReplies.close();
   ui.messages.querySelectorAll("audio, video").forEach(node => node.pause());
   ui.workspace.dataset.view = "list";
   const selected = ui.list.querySelector('[aria-pressed="true"]');
   (selected || ui.search).focus({ preventScroll: true });
 });
-ui.draft.addEventListener("input", () => {
+function updateDraft() {
   if (!replyTarget(state.active)) return;
   const draft = draftFor(state.active.contact.key);
   if (draft.text.trim() !== ui.draft.value.trim()) draft.attempt = null;
@@ -1545,7 +1567,12 @@ ui.draft.addEventListener("input", () => {
   draft.notice = "";
   draft.tone = "";
   updateComposer();
+}
+ui.draft.addEventListener("input", event => {
+  updateDraft();
+  if (!event.isComposing) quickReplies.refresh();
 });
+ui.draft.addEventListener("compositionend", quickReplies.refresh);
 function chooseReplyAccount(selected) {
   const thread = state.active;
   if (!thread || !eligibleReplyAccounts(thread).some(account => account.id === selected)) return false;
@@ -1554,6 +1581,7 @@ function chooseReplyAccount(selected) {
   thread.preferredReplyAccountId = selected;
   thread.replyAccountId = selected;
   updateComposer();
+  quickReplies.refresh();
   renderConnection();
   return true;
 }
@@ -1562,6 +1590,7 @@ ui.assume.addEventListener("click", () => {
   if (chooseReplyAccount(ui.assume.dataset.accountId)) ui.draft.focus();
 });
 ui.draft.addEventListener("keydown", (event) => {
+  if (event.isComposing || quickReplies.onKeyDown(event)) return;
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !ui.send.disabled) {
     event.preventDefault();
     ui.composer.requestSubmit();

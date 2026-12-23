@@ -6,7 +6,7 @@ WORKDIR /app
 # A imagem Alpine é mínima e não inclui o executável git por padrão.
 RUN apk add --no-cache git openssh-client
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json baileys-quick-replies-patch.js ./
 RUN npm ci --omit=dev
 
 # Arquivos da aplicação.
@@ -17,6 +17,7 @@ COPY server.js db.js auth-store.js whatsapp.js message-store.js identity-resolve
 COPY automation-model.js automation-store.js automation-worker.js automation-routes.js ./
 COPY bulk-audience.js bulk-campaigns.js ./
 COPY media-storage.js whatsapp-message.js inbox-store.js outbound-queue.js ./
+COPY quick-replies.js ./
 COPY public ./public
 COPY test ./test
 

@@ -106,10 +106,17 @@
               <span>Enviar por</span>
               <select id="conversation-reply-account"></select>
             </label>
-            <label class="field">
-              <span class="conversation-visually-hidden">Mensagem</span>
-              <textarea id="conversation-draft" rows="2" maxlength="4000" placeholder="Escreva sua mensagem" required></textarea>
-            </label>
+            <div id="conversation-draft-area" class="conversation-draft-area">
+              <label class="field">
+                <span class="conversation-visually-hidden">Mensagem</span>
+                <textarea id="conversation-draft" rows="2" maxlength="4000" placeholder="Escreva uma mensagem ou digite /" aria-autocomplete="list" aria-controls="conversation-quick-reply-list" aria-describedby="conversation-quick-reply-hint" required></textarea>
+              </label>
+              <span id="conversation-quick-reply-hint" class="conversation-visually-hidden">Digite barra no início para abrir respostas rápidas.</span>
+              <div id="conversation-quick-replies" class="conversation-quick-replies" hidden>
+                <ul id="conversation-quick-reply-list" role="listbox" aria-label="Respostas rápidas"></ul>
+                <p id="conversation-quick-reply-status" class="conversation-note" role="status"></p>
+              </div>
+            </div>
             <button id="conversation-send" class="button button-primary" type="submit" disabled>Enviar</button>
             <p id="conversation-send-status" class="conversation-note" role="status"></p>
           </form>
