@@ -1,5 +1,6 @@
 import express from "express";
-import { AccountError } from "./accounts-store.js";
+import { AccountError, PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
+import { archiveAccountConversations } from "./inbox-store.js";
 import { OperationsStore } from "./operations-store.js";
 import { normalizePairingPhone } from "./whatsapp.js";
 
@@ -71,6 +72,28 @@ export function accountsRouter({ registry, requireAdmin, selectAccount, sensitiv
     const account = await registry.replace(current, phone(req.body?.phone));
     if (!account) throw new AccountError("ACCOUNT_BUSY", "A conta está em uso pelo pareamento. Aguarde para substituir o número.", 409);
     res.json({ account: await registry.describe(account) });
+  });
+
+  router.post("/accounts/:id/archive-conversations", sensitive("archive-account-conversations", 8), async (req, res) => {
+    const { count } = await registry.store.archiveConversations(req.params.id, archiveAccountConversations);
+    res.json({ ok: true, archivedCount: count });
+  });
+
+  router.delete("/accounts/:id", sensitive("retire-account", 6), async (req, res) => {
+    const { id } = req.params;
+    if (req.body?.confirmAccountId !== id || typeof req.body?.archiveConversations !== "boolean") {
+      throw new AccountError("ACCOUNT_RETIRE_CONFIRMATION_REQUIRED", "Confirme a conta e a opção de arquivamento.");
+    }
+    const archive = req.body.archiveConversations ? archiveAccountConversations : undefined;
+    const { account, archivedCount } = await registry.deactivate(id, archive);
+    res.json({
+      ok: true,
+      account: {
+        id: account.id, name: account.name, phone: account.phone, provider: account.provider,
+        status: "RETIRED", connected: false, isPrimary: account.id === PRIMARY_ACCOUNT_ID, retiredAt: account.retiredAt,
+      },
+      archivedCount,
+    });
   });
 
   router.get("/accounts/:id/settings", async (req, res) => {

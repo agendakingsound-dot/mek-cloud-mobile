@@ -9,10 +9,10 @@ import { AccountError, PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
 import { AccountRegistry } from "./account-registry.js";
 import { accountsRouter } from "./accounts-routes.js";
 import { normalizePairingPhone } from "./whatsapp.js";
-import { generateRequestId, normalizePhone, phoneToJid } from "./message-store.js";
+import { generateRequestId, MessageStore, normalizePhone, phoneToJid } from "./message-store.js";
 import {
   getInboxConversation, isInboxConversationKey, isInboxCursor, listInboxConversations,
-  listInboxConversationLabels, listInboxLabels, setInboxConversationLabel,
+  listInboxConversationLabels, listInboxLabels, setInboxConversationLabel, setInboxConversationsArchived,
 } from "./inbox-store.js";
 import { OutboundQueue } from "./outbound-queue.js";
 import { ensureOperationsSchema } from "./operations-store.js";
@@ -20,7 +20,8 @@ import { parseMetaWebhook, verifyMetaWebhookSignature } from "./meta-channels.js
 import { operationsRouter } from "./operations-routes.js";
 import { automationRoutes } from "./automation-routes.js";
 import { getQuickReplyMedia, listQuickReplies, MAX_QUICK_REPLY_MEDIA_BYTES, removeQuickReplyMedia,
-  replaceQuickReplyMedia } from "./quick-replies.js";
+  replaceQuickReplyMedia, setQuickReplyCta } from "./quick-replies.js";
+import { normalizeMessageCta } from "./public/assets/message-cta.js";
 import { getQuickReplyLinkPreview } from "./quick-reply-link-preview.js";
 
 const app = express();
@@ -435,7 +436,7 @@ async function sendTextMessage(req, res) {
   }
   const { messageStore, manager: whatsapp, initialized, retiring } = req.mekAccount;
   const admin = req.path === "/api/admin/messages/text";
-  if (!admin && (!initialized || retiring)) {
+  if (retiring || (!admin && !initialized)) {
     return res.status(503).json({ error: "MESSAGING_NOT_READY" });
   }
 
@@ -475,7 +476,7 @@ async function sendTextMessage(req, res) {
     const key = sharedKey !== undefined ? sharedKey
       : localKey.startsWith("jid:") ? `account:${selected.id}:${localKey}` : localKey;
     if (!isInboxConversationKey(key)) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
-    const accountIds = sharedKey !== undefined ? (await registry.store.list()).map(account => account.id) : [selected.id];
+    const accountIds = sharedKey !== undefined ? await historicalInboxAccountIds() : [selected.id];
     const conversation = await getInboxConversation(pool, { accountIds, key, limit: 1 });
     if (!conversation) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
     const route = conversation.reply_route;
@@ -633,9 +634,14 @@ app.use("/api/admin/inbox", requireAdmin, (_req, res, next) => {
   next();
 });
 
+async function historicalInboxAccountIds() {
+  return (await registry.store.list({ includeRetired: true })).map(row => row.id);
+}
+
 app.get("/api/admin/inbox/accounts", async (_req, res) => {
-  const rows = await registry.store.list();
-  res.json({ accounts: rows.map(row => {
+  const rows = await registry.store.list({ includeRetired: true });
+  const historicalAccounts = rows.map(row => ({ id: row.id, name: row.name, retired: Boolean(row.retiredAt) }));
+  res.json({ historicalAccounts, accounts: rows.filter(row => !row.retiredAt).map(row => {
     const { status, connected } = inboxConnection(row);
     return { id: row.id, name: row.name, phone: row.phone, provider: row.provider, status, connected,
       isPrimary: row.id === (registry.defaultAccountId ?? PRIMARY_ACCOUNT_ID) };
@@ -653,6 +659,18 @@ app.get("/api/admin/inbox/quick-replies", async (req, res) => {
     return res.status(400).json({ error: "INVALID_ACCOUNT" });
   }
   res.json({ quickReplies: await listQuickReplies(pool, accountId) });
+});
+
+app.patch("/api/admin/inbox/quick-replies/:id/cta", sensitive("quick-reply-cta", 15), async (req, res) => {
+  const { accountId } = req.query;
+  const input = req.body?.cta;
+  const cta = normalizeMessageCta(input);
+  if (!validInboxAccount(accountId) || !databaseIdCursor(req.params.id) || (input !== null && !cta)) {
+    return res.status(400).json({ error: "INVALID_QUICK_REPLY_CTA" });
+  }
+  const quickReply = await setQuickReplyCta(pool, accountId, req.params.id, cta);
+  if (!quickReply) return res.status(404).json({ error: "QUICK_REPLY_NOT_FOUND" });
+  res.json({ quickReply });
 });
 
 app.post("/api/admin/inbox/quick-replies/link-preview", sensitive("quick-reply-preview", 18), async (req, res) => {
@@ -709,7 +727,7 @@ app.delete(quickReplyMediaPath, quickReplyMediaRoute, sensitive("quick-reply-med
 app.get("/api/admin/inbox/labels", async (req, res) => {
   const filter = req.query.accountId ?? "all";
   if (typeof filter !== "string" || !inboxAccountId.test(filter)) return res.status(400).json({ error:"INVALID_ACCOUNT" });
-  const visibleAccountIds = (await registry.store.list()).map(account => account.id);
+  const visibleAccountIds = await historicalInboxAccountIds();
   if (filter !== "all" && !visibleAccountIds.includes(filter)) return res.status(404).json({ error:"ACCOUNT_NOT_FOUND" });
   const accountIds = filter === "all" ? visibleAccountIds : [filter];
   res.json(await listInboxLabels(pool,{accountIds,visibleAccountIds}));
@@ -719,32 +737,47 @@ app.get("/api/admin/inbox/conversations", async (req, res) => {
   const page = conversationPage(req.query, 40, isInboxCursor);
   const search = req.query.search ?? "";
   const filter = req.query.account ?? "all";
+  const archiveFlag = req.query.archived ?? "0";
+  const originAccountId = req.query.originAccountId || null;
   const rawLabels = req.query.labels ?? "";
   const labelIds = typeof rawLabels === "string" && rawLabels.length <= 3699
     ? [...new Set(rawLabels.split(",").filter(Boolean))] : null;
   if (!page || typeof search !== "string" || search.length > 100 ||
       typeof filter !== "string" || !inboxAccountId.test(filter) ||
+      !["0", "1"].includes(archiveFlag) ||
+      (originAccountId !== null && (archiveFlag !== "1" || !validInboxAccount(originAccountId))) ||
       !labelIds || labelIds.some(id => !inboxLabelId.test(id))) {
     return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
   }
   try {
-    const rows = await registry.store.list();
-    const visibleAccountIds = rows.map(row => row.id);
-    if (filter !== "all" && !visibleAccountIds.includes(filter)) {
+    const visibleAccountIds = await historicalInboxAccountIds();
+    if ((filter !== "all" && !visibleAccountIds.includes(filter)) ||
+        (originAccountId && !visibleAccountIds.includes(originAccountId))) {
       return res.status(404).json({ error: "ACCOUNT_NOT_FOUND" });
     }
     const accountIds = filter === "all" ? visibleAccountIds : [filter];
-    res.json(await listInboxConversations(pool, { ...page, accountIds, visibleAccountIds, search: search.trim(), labelIds }));
+    res.json(await listInboxConversations(pool, { ...page, accountIds, visibleAccountIds, search: search.trim(), labelIds,
+      archived: archiveFlag === "1", originAccountId }));
   } catch (error) {
     console.error("[INBOX][LIST]", error.code || error.name);
     res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
   }
 });
 
+app.patch("/api/admin/inbox/conversations/archive", sensitive("conversation-archive", 20), async (req, res) => {
+  const { keys, archived } = req.body ?? {};
+  if (!Array.isArray(keys) || keys.length < 1 || keys.length > 100 ||
+      !keys.every(isInboxConversationKey) || typeof archived !== "boolean") {
+    return res.status(400).json({ error: "INVALID_CONVERSATION_ARCHIVE" });
+  }
+  const accountIds = await historicalInboxAccountIds();
+  res.json(await setInboxConversationsArchived(pool, { keys: [...new Set(keys)], accountIds, archived }));
+});
+
 async function inboxLabelConversation(req,res,next) {
   const key = req.params.key;
   if (!isInboxConversationKey(key)) return res.status(400).json({ error:"INVALID_CONVERSATION_QUERY" });
-  const accountIds = (await registry.store.list()).map(row => row.id);
+  const accountIds = await historicalInboxAccountIds();
   const conversation = await getInboxConversation(pool,{accountIds,key,limit:1});
   if (!conversation) return res.status(404).json({ error:"CONVERSATION_NOT_FOUND" });
   req.labelConversation = { accountIds,conversation };
@@ -761,8 +794,10 @@ app.patch("/api/admin/inbox/conversations/:key/labels", inboxLabelConversation, 
       typeof labelId !== "string" || !inboxLabelId.test(labelId) || typeof assigned !== "boolean") {
     return res.status(400).json({ error:"INVALID_LABEL" });
   }
-  const { accountIds,conversation } = req.labelConversation;
-  if (!accountIds.includes(accountId)) return res.status(404).json({ error:"ACCOUNT_NOT_FOUND" });
+  const { conversation } = req.labelConversation;
+  if (!(await registry.store.list()).some(account => account.id === accountId)) {
+    return res.status(404).json({ error:"ACCOUNT_NOT_FOUND" });
+  }
   const label = await setInboxConversationLabel(pool,{ accountId,labelId,assigned,conversation,context:registry.entries.get(accountId) });
   if (!label) return res.status(404).json({ error:"LABEL_NOT_AVAILABLE" });
   res.json({ label });
@@ -773,7 +808,7 @@ app.get("/api/admin/inbox/conversations/:key/messages", async (req, res) => {
   const key = req.params.key;
   if (!page || !isInboxConversationKey(key)) return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
   try {
-    const accountIds = (await registry.store.list()).map(row => row.id);
+    const accountIds = await historicalInboxAccountIds();
     const result = await getInboxConversation(pool, { ...page, accountIds, key });
     if (!result) return res.status(404).json({ error: "CONVERSATION_NOT_FOUND" });
     if (result.reply_route?.account_id &&
@@ -829,13 +864,20 @@ app.get("/api/admin/conversations/:key/messages", requireAdmin, selectAccount, a
   }
 });
 
-app.get("/api/admin/conversations/:key/messages/:messageId/media", requireAdmin, selectAccount, async (req, res) => {
+app.get("/api/admin/conversations/:key/messages/:messageId/media", requireAdmin, async (req, res) => {
+  if (!schemaReady || !registry) return res.status(503).json({ error: "MESSAGING_NOT_READY" });
+  const accountId = req.get("X-MEK-Account") || PRIMARY_ACCOUNT_ID;
+  if (!validInboxAccount(accountId)) return res.status(400).json({ error: "INVALID_ACCOUNT" });
   const { key, messageId } = req.params;
   if (!conversationKeyPattern.test(key) || !/^[1-9]\d{0,18}$/.test(messageId) || BigInt(messageId) > 9223372036854775807n) {
     return res.status(400).json({ error: "INVALID_CONVERSATION_QUERY" });
   }
   try {
-    const file = await req.mekAccount.messageStore.openConversationMedia(key, messageId);
+    if (!(await historicalInboxAccountIds()).includes(accountId)) {
+      return res.status(404).json({ error: "ACCOUNT_NOT_FOUND" });
+    }
+    const messageStore = new MessageStore(pool, { accountId });
+    const file = await messageStore.openConversationMedia(key, messageId);
     if (!file) return res.status(404).json({ error: "MEDIA_NOT_FOUND" });
     if (file.media_type === "DOCUMENT") res.attachment(file.file_name || "arquivo");
     res.set({

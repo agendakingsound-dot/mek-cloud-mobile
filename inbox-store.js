@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { conversationMessage, sharedConversationRows } from "./message-store.js";
+import { conversationArchiveTable, conversationMessage, sharedConversationRows } from "./message-store.js";
 import { IdentityResolver, LID_JID_PATTERN, parseIdentity } from "./identity-resolver.js";
 
 const inboxKeyPattern = /^(?:phone:[1-9]\d{9,14}|account:[A-Za-z0-9_-]{1,64}:jid:[^\s/\\]{1,145})$/;
@@ -8,6 +8,26 @@ const maxId = 9223372036854775807n;
 const microsecondFormat = 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"';
 
 const inboxRows = sharedConversationRows("ANY($1::text[])");
+const archiveTable = conversationArchiveTable;
+
+export async function ensureConversationArchiveSchema(pool) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS ${archiveTable} (
+      conversation_id text PRIMARY KEY,
+      archived_at timestamptz NOT NULL DEFAULT statement_timestamp()
+    )`);
+}
+
+function newerLiveInbound(key, archivedAt) {
+  return `EXISTS (SELECT 1 FROM mek_whatsapp_messages fresh
+    WHERE fresh.crm_conversation_id=${key} AND fresh.live_inbound_at>${archivedAt})`;
+}
+
+function effectiveArchive(thread) {
+  return `LEFT JOIN ${archiveTable} archive ON archive.conversation_id=${thread}.inbox_key
+    AND NOT ${newerLiveInbound("archive.conversation_id", "archive.archived_at")}`;
+}
+
 const labelMembership = `label_members AS (
     SELECT l.account_id,l.label_id,m.inbox_key
     FROM mek_customer_labels l JOIN inbox_rows m USING(account_id,customer_id)
@@ -73,12 +93,13 @@ function nextCursor(row, id) {
 
 export async function listInboxConversations(pool, {
   accountIds, visibleAccountIds = accountIds, search = "", before = null, limit = 40, labelIds = [],
+  archived = false, originAccountId = null,
 }) {
   const { timestamp = null, id = null } = cursor(before);
   const digits = search.replace(/\D/g, "");
   const phoneSearch = digits.length >= 3 && /^[+\d\s().-]+$/.test(search) ? digits : "";
-  const parameters = [visibleAccountIds, accountIds, search, phoneSearch, timestamp, id, limit + 1];
-  if (labelIds.length) parameters.push(labelIds);
+  const parameters = [visibleAccountIds, accountIds, search, phoneSearch, timestamp, id, limit + 1,
+    originAccountId, archived, labelIds];
   const { rows } = await pool.query(`
     ${inboxRows},
     ${labelIds.length ? labelMembership + "," : ""}
@@ -92,8 +113,8 @@ export async function listInboxConversations(pool, {
         OR strpos(lower(COALESCE(customer_name,'')),lower($3))>0)
         ${labelIds.length ? `AND EXISTS (
           SELECT 1 FROM label_members a JOIN mek_labels l ON (l.account_id,l.id)=(a.account_id,a.label_id)
-          WHERE a.inbox_key=scoped.inbox_key AND a.label_id=ANY($8::uuid[]) AND a.account_id=ANY($2::text[]) AND l.active
-        )` : ""}
+          WHERE a.inbox_key=scoped.inbox_key AND a.label_id=ANY($10::uuid[]) AND a.account_id=ANY($2::text[]) AND l.active
+        )` : "AND cardinality($10::uuid[])=0"}
     ), latest AS (
       SELECT DISTINCT ON (m.inbox_key) m.*
       FROM scoped m JOIN matched k USING(inbox_key)
@@ -108,9 +129,13 @@ export async function listInboxConversations(pool, {
       m.customer_id AS "customerId",m.customer_name AS "customerName",m.chat_id AS "chatId",
       s.source_account_ids[1] AS "ownerAccountId",m.account_id AS "lastAccountId",
       s.source_account_ids AS "sourceAccountIds",
+      archive.archived_at AS "archivedAt",archive.archived_at IS NOT NULL AS archived,
       to_char(m.message_at AT TIME ZONE 'UTC','${microsecondFormat}') AS cursor_at
     FROM latest m JOIN sources s USING(inbox_key)
-    WHERE $5::timestamptz IS NULL OR (m.message_at,m.id)<($5::timestamptz,$6::bigint)
+    ${effectiveArchive("m")}
+    WHERE ($5::timestamptz IS NULL OR (m.message_at,m.id)<($5::timestamptz,$6::bigint))
+      AND ($8::text IS NULL OR s.source_account_ids[1]=$8)
+      AND (archive.archived_at IS NOT NULL)=$9::boolean
     ORDER BY m.message_at DESC,m.id DESC LIMIT $7`,
   parameters);
   const page = rows.slice(0, limit);
@@ -118,10 +143,11 @@ export async function listInboxConversations(pool, {
   return { conversations: page.map(({ cursor_at: _cursorAt, ...conversation }) => conversation), nextBefore };
 }
 
-export async function listInboxLabels(pool, { accountIds, visibleAccountIds = accountIds }) {
+export async function listInboxLabels(pool, { accountIds, visibleAccountIds = accountIds, archived = false }) {
   const { rows: [result] } = await pool.query(`
     ${inboxRows}, ${labelMembership}, visible AS (
-      SELECT DISTINCT inbox_key FROM inbox_rows WHERE account_id=ANY($2::text[])
+      SELECT DISTINCT m.inbox_key FROM inbox_rows m ${effectiveArchive("m")}
+      WHERE m.account_id=ANY($2::text[]) AND (archive.archived_at IS NOT NULL)=$3::boolean
     ), labels AS (
       SELECT ${labelFields} FROM mek_labels l ${labelLinks}
       WHERE l.account_id=ANY($2::text[]) AND l.active
@@ -140,8 +166,54 @@ export async function listInboxLabels(pool, { accountIds, visibleAccountIds = ac
         ORDER BY lower(l.name),l."accountId",l.id) FROM labels l
         LEFT JOIN counts c ON (c.account_id,c.label_id)=(l."accountId",l.id)
         LEFT JOIN grouped g ON g.name=l.name AND g.color IS NOT DISTINCT FROM l.color),'[]'::jsonb) AS labels`,
-  [visibleAccountIds,accountIds]);
+  [visibleAccountIds,accountIds,archived]);
   return result;
+}
+
+async function writeArchiveSelection(pool, selection, params, archived) {
+  const mutation = archived ? `
+    INSERT INTO ${archiveTable} AS saved(conversation_id)
+    SELECT inbox_key FROM selected ORDER BY inbox_key
+    ON CONFLICT (conversation_id) DO UPDATE SET archived_at=EXCLUDED.archived_at
+    WHERE ${newerLiveInbound("saved.conversation_id", "saved.archived_at")}`
+    : `DELETE FROM ${archiveTable} old USING selected WHERE old.conversation_id=selected.inbox_key`;
+  const { rows } = await pool.query(`
+    ${selection}, changed AS (${mutation})
+    SELECT inbox_key AS key FROM selected ORDER BY inbox_key`, params);
+  return { keys: rows.map(row => row.key), archived, count: rows.length };
+}
+
+export function setInboxConversationsArchived(pool, { keys, accountIds, archived }) {
+  const requested = [...new Set(keys.filter(isInboxConversationKey))];
+  if (!requested.length) return Promise.resolve({ keys: [], archived, count: 0 });
+  return writeArchiveSelection(pool, `
+    ${inboxRows},
+    resolved AS (
+      SELECT DISTINCT ON (requested.key) m.inbox_key
+      FROM unnest($2::text[]) requested(key) JOIN inbox_rows m ON m.inbox_key=requested.key
+        OR ('account:' || m.account_id || ':jid:' || m.remote_jid)=requested.key
+        OR ('account:' || m.account_id || ':jid:' || m.lid || '@lid')=requested.key
+      ORDER BY requested.key,(m.inbox_key=requested.key) DESC,m.message_at DESC,m.id DESC
+    ), selected AS (SELECT DISTINCT inbox_key FROM resolved)`,
+  [accountIds, requested], archived);
+}
+
+export function archiveAccountConversations(pool, accountId) {
+  return writeArchiveSelection(pool, `
+    ${sharedConversationRows("ANY(ARRAY(SELECT id FROM mek_accounts))")},
+    participants AS (
+      SELECT inbox_key,account_id FROM inbox_rows
+      UNION
+      SELECT m.inbox_key, source.dispatch_original_account_id FROM inbox_rows m
+      JOIN mek_whatsapp_messages source ON (source.account_id,source.id)=(m.account_id,m.id)
+      WHERE source.dispatch_original_account_id IS NOT NULL
+    ), selected AS (
+      SELECT DISTINCT p.inbox_key FROM participants p
+      WHERE p.account_id=$1 AND NOT EXISTS (
+        SELECT 1 FROM participants other JOIN mek_accounts account ON account.id=other.account_id
+        WHERE other.inbox_key=p.inbox_key AND other.account_id<>$1 AND account.retired_at IS NULL
+      )
+    )`, [accountId], true);
 }
 
 export async function listInboxConversationLabels(pool, { accountIds, conversation }) {
@@ -298,6 +370,7 @@ export async function getInboxConversation(pool, { accountIds, key, before = nul
     )
     SELECT t.inbox_key,t.inbox_phone AS phone,t.crm_customer_id,route.remote_jid AS route_jid,route.session_id AS route_session,
       s.source_account_ids[1] AS "ownerAccountId",s.source_account_ids AS "sourceAccountIds",
+      archive.archived_at AS "archivedAt",archive.archived_at IS NOT NULL AS archived,
       owner.conversation_key AS "conversationKey",owner.customer_id AS "customerId",
       owner.customer_name AS "customerName",owner.chat_id AS "chatId",
       p.id,p.account_id,p.remote_jid,p.customer_id,p.chat_id,p.conversation_key,
@@ -310,6 +383,7 @@ export async function getInboxConversation(pool, { accountIds, key, before = nul
         'size',a.size,'duration',a.duration,'caption',a.caption
       ) END AS media
     FROM target t JOIN sources s USING(inbox_key)
+    ${effectiveArchive("t")}
     JOIN LATERAL (
       SELECT conversation_key,customer_id,customer_name,chat_id FROM thread
       WHERE account_id=s.source_account_ids[1]
@@ -329,13 +403,14 @@ export async function getInboxConversation(pool, { accountIds, key, before = nul
     ORDER BY p.message_at DESC,p.id DESC`, [accountIds, key, timestamp, id, limit + 1]);
   if (!rows.length) return null;
   const { inbox_key: canonicalKey, crm_customer_id, phone, ownerAccountId, sourceAccountIds,
-    conversationKey, customerId, customerName, chatId } = rows[0];
+    conversationKey, customerId, customerName, chatId, archived, archivedAt } = rows[0];
   const candidates = rows[0].id == null ? [] : rows;
   const page = candidates.slice(0, limit);
   const nextBefore = candidates.length > limit && page.length ? nextCursor(page.at(-1), page.at(-1).id) : null;
   const messages = page.map(({
     inbox_key: _inboxKey, phone: _phone, ownerAccountId: _owner, sourceAccountIds: _sources,
     conversationKey: _conversationKey, customerId: _customerId, customerName: _customerName, chatId: _chatId,
+    archived: _archived, archivedAt: _archivedAt,
     route_jid: _routeJid, route_session: _routeSession,
     cursor_at, session_id, dispatch_original_account_id, ...row
   }) => conversationMessage({ ...row, conversation_id: canonicalKey,
@@ -346,6 +421,6 @@ export async function getInboxConversation(pool, { accountIds, key, before = nul
     timestamp: cursor_at,
     session_id: sessionId(session_id) || sessionId(row.raw_payload?.sessionId) })).reverse();
   return { key: canonicalKey, conversation_id: canonicalKey, crm_customer_id, phone, ownerAccountId, sourceAccountIds,
-    reply_route: replyRoute(rows[0]),
+    reply_route: replyRoute(rows[0]), archived, archivedAt,
     conversationKey, customerId, customerName, chatId, messages, nextBefore };
 }

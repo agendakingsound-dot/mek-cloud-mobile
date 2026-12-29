@@ -3,6 +3,8 @@
 import { accountCaption } from "./account-selection.js";
 import { createQuickReplyLinkPreview, createQuickReplyMediaPreview, createQuickReplyPicker, quickReplyLink } from "./conversation-quick-replies.js";
 
+import { messageWithCta, normalizeMessageCta } from "./message-cta.js";
+
 const byId = (id) => document.getElementById(id);
 const ui = {
   gate: byId("conversation-gate"),
@@ -16,11 +18,20 @@ const ui = {
   accounts: byId("conversation-accounts"),
   accountsStatus: byId("conversation-accounts-status"),
   accountName: byId("conversation-account-name"),
+  archiveFromAccounts: byId("conversation-archive-from-accounts"),
+  archiveToggle: byId("conversation-archive-toggle"),
+  archiveOriginField: byId("conversation-archive-origin-field"),
+  archiveOrigin: byId("conversation-archive-origin"),
+  archiveSelect: byId("conversation-archive-select"),
+  archiveBulk: byId("conversation-archive-bulk"),
+  archiveStatus: byId("conversation-archive-status"),
   backAccounts: byId("back-to-accounts"),
   search: byId("conversation-search"),
+  folderNav: byId("conversation-folder-nav"),
   folders: byId("conversation-folders"),
   foldersStatus: byId("conversation-folders-status"),
   list: byId("conversation-list"),
+  listTitle: byId("conversation-list-title"),
   listStatus: byId("conversation-list-status"),
   moreConversations: byId("load-more-conversations"),
   emptyThread: byId("conversation-no-selection"),
@@ -28,6 +39,8 @@ const ui = {
   back: byId("back-to-conversations"),
   title: byId("conversation-thread-title"),
   detail: byId("conversation-thread-detail"),
+  threadArchive: byId("conversation-thread-archive"),
+  threadArchiveStatus: byId("conversation-thread-archive-status"),
   log: byId("conversation-log"),
   threadStatus: byId("conversation-thread-status"),
   messages: byId("conversation-messages"),
@@ -69,8 +82,15 @@ const sessionKey = "mekAdminToken";
 const inbox = "/api/admin/inbox/conversations";
 const inboxAccounts = "/api/admin/inbox/accounts";
 const inboxLabels = "/api/admin/inbox/labels";
+const ctaEditor = byId("conversation-cta");
+const ctaTitle = byId("conversation-cta-title");
+const ctaUrl = byId("conversation-cta-url");
+const ctaPreview = byId("conversation-cta-preview");
+const ctaRemove = byId("conversation-cta-remove");
+
 const inboxQuickReplies = "/api/admin/inbox/quick-replies";
 const allAccounts = "all";
+const archiveBatchLimit = 100;
 const labelColors = [
   "#e27979", "#e5a143", "#d5ac38", "#9ab249", "#55ac6b", "#47a795", "#43a9b5",
   "#5799d1", "#627ec7", "#8877c5", "#ac79c0", "#d16da9", "#ce8570", "#ad8b71",
@@ -166,7 +186,13 @@ const state = {
   listRequest: null,
   active: null,
   accounts: [],
+  historicalAccounts: [],
   accountFilter: allAccounts,
+  archivedView: false,
+  archiveOrigin: "",
+  archiveSelecting: false,
+  archiveSelection: new Set(),
+  archiveRequest: null,
   labelFolder: null,
   folders: new Map(),
   foldersTotal: null,
@@ -279,6 +305,14 @@ function clearConversationState() {
   state.accountsLoadedAt = 0;
   state.listRequest?.abort();
   state.listRequest = null;
+  state.archiveRequest?.abort();
+  state.archiveRequest = null;
+  state.archivedView = false;
+  state.archiveOrigin = "";
+  state.archiveSelecting = false;
+  state.archiveSelection.clear();
+  note(ui.archiveStatus);
+  note(ui.threadArchiveStatus);
   clearFolders();
   releaseThread(state.active);
   state.active = null;
@@ -317,6 +351,7 @@ function lock(message = "", focus = false) {
   persistToken("");
   state.token = "";
   state.accounts = [];
+  state.historicalAccounts = [];
   state.accountFilter = allAccounts;
   ui.accounts.replaceChildren();
   ui.token.value = "";
@@ -337,7 +372,7 @@ async function authenticate(token, remembered = false) {
   try {
     const access = await request("/api/admin/verify", { token, expire: false });
     if (!access.ok) throw new Error("Autorização indisponível.");
-    const { accounts } = await request(inboxAccounts, { token, expire: false });
+    const { accounts, historicalAccounts = accounts } = await request(inboxAccounts, { token, expire: false });
     if (attempt !== authAttempt) return;
     ++state.session;
     state.token = token;
@@ -348,6 +383,7 @@ async function authenticate(token, remembered = false) {
     ui.workspace.hidden = false;
     ui.signOut.hidden = false;
     state.accounts = accounts;
+    state.historicalAccounts = historicalAccounts;
     state.accountsLoadedAt = Date.now();
     applyAccountFilter(allAccounts, "accounts");
     if (!remembered) ui.accounts.querySelector('[aria-pressed="true"]')?.focus();
@@ -371,7 +407,7 @@ function renderAccounts() {
     const number = account.phone ? formatPhone(account.phone) : "";
     button.type = "button";
     button.dataset.account = account.id;
-    button.setAttribute("aria-pressed", String(account.id === state.accountFilter));
+    button.setAttribute("aria-pressed", String(!state.archivedView && account.id === state.accountFilter));
     const status = account.connected ? "Conectado" : ({
       DRY_RUN: "Modo de teste", ERROR: "Erro", QR: "Pareamento pendente",
       DISCONNECTED: "Desconectado", LOGGED_OUT: "Desconectado",
@@ -392,12 +428,69 @@ function accountFor(id) {
   return state.accounts.find(account => account.id === id);
 }
 
+function displayAccountFor(id) {
+  return accountFor(id) || state.historicalAccounts.find(account => account.id === id);
+}
+
+function renderArchiveOrigins() {
+  const all = make("option", "", "Todas as origens");
+  all.value = "";
+  ui.archiveOrigin.replaceChildren(all, ...state.historicalAccounts.map(account => {
+    const name = accountCaption(account) || account.id;
+    const option = make("option", "", account.retired ? name + " (conta removida)" : name);
+    option.value = account.id;
+    return option;
+  }));
+  ui.archiveOrigin.value = state.archiveOrigin;
+}
+
+function renderArchiveView() {
+  const archived = state.archivedView;
+  ui.listTitle.textContent = archived ? "Arquivadas" : "Histórico";
+  ui.archiveToggle.textContent = archived ? "Voltar ao histórico" : "Arquivadas";
+  ui.archiveToggle.setAttribute("aria-pressed", String(archived));
+  ui.accountName.hidden = archived;
+  ui.folderNav.hidden = archived;
+  ui.foldersStatus.hidden = archived;
+  ui.archiveOriginField.hidden = !archived || !state.historicalAccounts.length;
+  ui.openNew.hidden = archived || !state.accounts.some(account => account.provider === "BAILEYS");
+  renderArchiveOrigins();
+}
+
+function showArchive(archived) {
+  if (state.archivedView !== archived) {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = null;
+    state.search = ui.search.value.trim();
+    state.archivedView = archived;
+    state.archiveOrigin = "";
+    if (!archived && state.accountFilter !== allAccounts && !accountFor(state.accountFilter)) {
+      state.accountFilter = allAccounts;
+      ui.accountName.textContent = "Todas as contas";
+      clearFolders();
+      renderFolders();
+    }
+    state.foldersRequest?.abort();
+    state.foldersRequest = null;
+    note(ui.archiveStatus);
+    renderArchiveView();
+    renderAccounts();
+    resetList();
+    if (!archived) void loadLabelFolders();
+  }
+  ui.workspace.dataset.view = "list";
+  ui.search.focus({ preventScroll: true });
+}
+
 function applyAccountFilter(id, view = "list") {
   state.accountFilter = id;
+  state.archivedView = false;
+  state.archiveOrigin = "";
+  note(ui.archiveStatus);
   clearFolders();
   ui.accountName.textContent = id === allAccounts ? "Todas as contas" : accountCaption(accountFor(id));
   ui.workspace.dataset.view = view;
-  ui.openNew.hidden = !state.accounts.some(account => account.provider === "BAILEYS");
+  renderArchiveView();
   note(ui.accountsStatus, state.accounts.length ? "" : "Cadastre uma conta em Administração.");
   renderAccounts();
   renderFolders();
@@ -558,7 +651,7 @@ function clearFolders() {
 }
 
 async function loadLabelFolders({ force = false, refreshList = true } = {}) {
-  if (!state.token || (!force && (state.foldersRequest || Date.now() - state.foldersLoadedAt < 25_000))) return;
+  if (!state.token || state.archivedView || (!force && (state.foldersRequest || Date.now() - state.foldersLoadedAt < 25_000))) return;
   state.foldersRequest?.abort();
   const controller = new AbortController();
   state.foldersRequest = controller;
@@ -589,7 +682,7 @@ async function loadLabelFolders({ force = false, refreshList = true } = {}) {
 }
 
 function renderConversations() {
-  const focusedKey = ui.list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  const focused = ui.list.contains(document.activeElement) ? document.activeElement.dataset : {};
   const conversations = [...state.conversations.values()].sort((a, b) =>
     compareTimes(b.lastAt, a.lastAt) || compareIds(b.lastId, a.lastId));
   const fragment = document.createDocumentFragment();
@@ -605,18 +698,45 @@ function renderConversations() {
       make("span", "conversation-row-title", titleFor(item)),
       make("span", "conversation-row-preview", direction + contentFor(item.lastContent, item.lastType)),
     );
-    const lastAccount = accountFor(item.lastAccountId);
+    const lastAccount = displayAccountFor(item.lastAccountId);
     if (lastAccount) preview.append(make("span", "conversation-row-origin", accountCaption(lastAccount)));
     const date = make("time", "conversation-row-time", conversationTime(item.lastAt));
     if (asDate(item.lastAt)) date.dateTime = item.lastAt;
     row.append(preview, date);
     const entry = make("li");
+    if (state.archiveSelecting) {
+      entry.className = "conversation-list-choice";
+      const check = make("input");
+      check.type = "checkbox";
+      check.dataset.archiveKey = item.key;
+      check.checked = state.archiveSelection.has(item.key);
+      check.disabled = Boolean(state.archiveRequest) || (!check.checked && state.archiveSelection.size >= archiveBatchLimit);
+      check.setAttribute("aria-label", "Selecionar " + titleFor(item));
+      const label = make("label", "conversation-list-choice-check");
+      label.append(check);
+      entry.append(label);
+      if (item.key === focused.archiveKey) nextFocus = check;
+    }
     entry.append(row);
     fragment.append(entry);
-    if (item.key === focusedKey) nextFocus = row;
+    if (item.key === focused.key) nextFocus = row;
   }
   ui.list.replaceChildren(fragment);
   nextFocus?.focus({ preventScroll: true });
+  renderArchiveActions();
+}
+
+function renderArchiveActions() {
+  const count = state.archiveSelection.size;
+  const selecting = state.archiveSelecting && state.conversations.size > 0;
+  const busy = Boolean(state.archiveRequest);
+  ui.archiveSelect.hidden = !state.conversations.size;
+  ui.archiveSelect.disabled = busy;
+  ui.archiveSelect.textContent = selecting ? "Cancelar seleção" : "Selecionar";
+  ui.archiveSelect.setAttribute("aria-pressed", String(selecting));
+  ui.archiveBulk.hidden = !selecting;
+  ui.archiveBulk.disabled = busy || !count;
+  ui.archiveBulk.textContent = (state.archivedView ? "Desarquivar" : "Arquivar") + (count ? " (" + countFormat.format(count) + ")" : "");
 }
 
 function resetList() {
@@ -625,7 +745,10 @@ function resetList() {
   state.listLoaded = false;
   state.listCursor = null;
   state.conversations.clear();
+  state.archiveSelecting = false;
+  state.archiveSelection.clear();
   ui.list.replaceChildren();
+  renderArchiveActions();
   ui.moreConversations.hidden = true;
   void loadConversations();
 }
@@ -634,8 +757,13 @@ async function loadConversations({ more = false, quiet = false } = {}) {
   if (!state.token || state.listRequest || (more && !state.listCursor)) return;
   const controller = new AbortController();
   state.listRequest = controller;
-  const search = new URLSearchParams({ account: state.accountFilter, search: state.search, limit: "30" });
-  const folder = state.folders.get(state.labelFolder);
+  const archived = state.archivedView;
+  const search = new URLSearchParams({ account: archived ? allAccounts : state.accountFilter, search: state.search, limit: "30" });
+  const folder = archived ? null : state.folders.get(state.labelFolder);
+  if (archived) {
+    search.set("archived", "1");
+    if (state.archiveOrigin) search.set("originAccountId", state.archiveOrigin);
+  }
   if (folder) search.set("labels", folder.labels.map(label => label.id).join(","));
   if (more) search.set("before", state.listCursor);
   if (!quiet) note(ui.listStatus, "Carregando conversas…");
@@ -645,7 +773,7 @@ async function loadConversations({ more = false, quiet = false } = {}) {
     if (state.listRequest !== controller) return;
     let changed = !state.listLoaded;
     if (!state.listLoaded || more) state.listCursor = result.nextBefore;
-    if (folder && !more && state.listLoaded) {
+    if (!more && state.listLoaded) {
       const visible = new Set(result.conversations.map(item => item.key));
       const boundary = result.conversations.at(-1);
       if (!result.nextBefore) state.listCursor = null;
@@ -654,6 +782,7 @@ async function loadConversations({ more = false, quiet = false } = {}) {
         if (!result.nextBefore || (boundary && (compareTimes(item.lastAt, boundary.lastAt) ||
             compareIds(item.lastId, boundary.lastId)) >= 0)) {
           state.conversations.delete(key);
+          state.archiveSelection.delete(key);
           changed = true;
         }
       }
@@ -665,11 +794,16 @@ async function loadConversations({ more = false, quiet = false } = {}) {
           previous.lastAt !== item.lastAt || previous.customerName !== item.customerName ||
           previous.lastAccountId !== item.lastAccountId) changed = true;
       state.conversations.set(item.key, item);
+      if (typeof item.archived === "boolean" && state.active?.contact.key === item.key &&
+          state.active.archived !== item.archived && !state.archiveRequest) {
+        state.active.archived = item.archived;
+        renderThreadHeading(state.active);
+      }
     }
     if (changed) renderConversations();
     ui.moreConversations.hidden = !state.listCursor;
     note(ui.listStatus, state.conversations.size ? "" : state.search ? "Nenhuma conversa encontrada." :
-      folder ? "Nenhuma conversa nesta pasta." : "Ainda não há conversas no histórico.");
+      archived ? "Nenhuma conversa arquivada." : folder ? "Nenhuma conversa nesta pasta." : "Ainda não há conversas no histórico.");
   } catch (error) {
     if (error.name !== "AbortError" && state.listRequest === controller) {
       note(ui.listStatus, "Não foi possível carregar as conversas. Tentando novamente.", "error");
@@ -682,9 +816,47 @@ async function loadConversations({ more = false, quiet = false } = {}) {
   }
 }
 
+async function setArchived(keys, archived, thread = null) {
+  if (!state.token || state.archiveRequest || !keys.length || keys.length > archiveBatchLimit) return;
+  const controller = new AbortController();
+  state.archiveRequest = controller;
+  const focus = document.activeElement;
+  const status = () => thread && state.active === thread ? ui.threadArchiveStatus : ui.archiveStatus;
+  note(status(), "Atualizando…");
+  renderConversations();
+  if (state.active) renderThreadHeading(state.active);
+  let changed = false;
+  try {
+    const result = await request(inbox + "/archive", { method: "PATCH", body: { keys, archived }, signal: controller.signal });
+    if (state.archiveRequest !== controller) return;
+    const current = state.active;
+    const currentKey = current?.inboxKey || current?.contact.key;
+    if (currentKey && (keys.includes(currentKey) || result.keys?.includes(currentKey))) current.archived = archived;
+    const count = result.count ?? keys.length;
+    const label = count === 1 ? "1 conversa" : countFormat.format(count) + " conversas";
+    note(status(), label + (archived ? (count === 1 ? " arquivada." : " arquivadas.") :
+      (count === 1 ? " desarquivada." : " desarquivadas.")), "success");
+    changed = true;
+    state.foldersLoadedAt = 0;
+    resetList();
+    void loadLabelFolders();
+  } catch (error) {
+    if (state.archiveRequest !== controller) return;
+    note(status(), error.message || "Não foi possível atualizar o arquivamento.", "error");
+  } finally {
+    if (state.archiveRequest === controller) {
+      state.archiveRequest = null;
+      renderConversations();
+      if (state.active) renderThreadHeading(state.active);
+      if (focus === ui.threadArchive && state.active === thread) ui.threadArchive.focus({ preventScroll: true });
+      if (focus === ui.archiveBulk && changed) ui.search.focus({ preventScroll: true });
+    }
+  }
+}
+
 function draftFor(key) {
   if (!state.drafts.has(key)) {
-    state.drafts.set(key, { text: "", media: null, linkPreviewAccountId: null, attempt: null, sending: false, notice: "", tone: "" });
+    state.drafts.set(key, { text: "", media: null, cta: null, linkPreviewAccountId: null, attempt: null, sending: false, notice: "", tone: "" });
   }
   return state.drafts.get(key);
 }
@@ -722,6 +894,21 @@ function wantsDraftLinkPreview(draft, target, accountId) {
     draft.linkPreviewAccountId === accountId && quickReplyLink(draft.text));
 }
 
+function updateDraftCta(draft, locked, limit) {
+  const fields = draft.cta;
+  const cta = normalizeMessageCta(fields);
+  const tooLong = messageWithCta(draft.text, cta).length > limit;
+  if (ctaTitle.value !== (fields?.title ?? "")) ctaTitle.value = fields?.title ?? "";
+  if (ctaUrl.value !== (fields?.url ?? "")) ctaUrl.value = fields?.url ?? "";
+  ctaPreview.textContent = fields && !cta ? "Informe um título e uma URL HTTPS válida."
+    : tooLong ? "A mensagem com o link ultrapassa o limite de caracteres."
+    : cta ? "Prévia do link clicável · " + messageWithCta("", cta)
+    : "O destinatário recebe o link clicável junto com a mensagem.";
+  ctaTitle.disabled = ctaUrl.disabled = ctaRemove.disabled = locked;
+  ctaRemove.hidden = !fields;
+  return { cta, invalid: Boolean(fields && !cta) || tooLong };
+}
+
 function updateComposer() {
   const thread = state.active;
   const target = replyTarget(thread);
@@ -744,6 +931,7 @@ function updateComposer() {
   if (draft.linkPreviewAccountId !== thread.replyAccountId || !target.inboxConversationKey) {
     draft.linkPreviewAccountId = null;
   }
+  if (draft.cta?.accountId && draft.cta.accountId !== thread.replyAccountId) draft.cta = null;
   const unavailable = !accounts.some(account => account.id === thread.replyAccountId);
   const senderLocked = draft.sending || Boolean(draft.attempt);
   renderReplyOptions(thread, accounts, senderLocked);
@@ -755,10 +943,13 @@ function updateComposer() {
   draftLinkPreview.update(previewAccount, draft.text);
   ui.draftLinkPreviewRemove.disabled = Boolean(draft.attempt);
   ui.draft.maxLength = target.messenger ? 2000 : 4000;
-  ui.draft.required = !draft.media;
+  ctaEditor.hidden = Boolean(target.messenger);
+  if (target.messenger) ctaEditor.open = false;
+  const { cta, invalid } = updateDraftCta(draft, senderLocked, ui.draft.maxLength);
+  ui.draft.required = !draft.media && !cta;
   ui.draft.placeholder = draft.media ? "Adicione uma legenda, se quiser" : "Escreva uma mensagem ou digite /";
   ui.draft.disabled = draft.sending || (target.messenger && unavailable);
-  ui.send.disabled = draft.sending || unavailable || (!draft.media && !draft.text.trim());
+  ui.send.disabled = draft.sending || unavailable || invalid || (!draft.media && !draft.text.trim() && !cta);
   ui.send.textContent = draft.sending ? "Enviando…" : "Enviar";
   const queuedNote = !target.messenger && !unavailable && !accountFor(thread.replyAccountId)?.connected
     ? "Conta de envio offline. A mensagem entrará na fila." : "";
@@ -805,10 +996,13 @@ function renderThreadHeading(thread) {
   ui.title.textContent = titleFor(contact);
   const target = replyTarget(thread);
   const channel = target?.messenger ? "Messenger" : target ? "WhatsApp" : "Histórico em modo de consulta";
-  const details = [accountCaption(accountFor(ownerAccountId)), channel];
+  const details = [accountCaption(displayAccountFor(ownerAccountId)), channel, thread.archived ? "Arquivada" : ""];
   if (contact.customerName && thread.phone) details.push(formatPhone(thread.phone));
   ui.detail.textContent = details.filter(Boolean).join(" · ");
   ui.labels.hidden = !thread.loaded || !thread.inboxKey || !ownerAccountId;
+  ui.threadArchive.hidden = !thread.inboxKey;
+  ui.threadArchive.disabled = Boolean(state.archiveRequest);
+  ui.threadArchive.textContent = thread.archived ? "Desarquivar" : "Arquivar";
 }
 
 function openConversation(contact, focus = "title") {
@@ -819,13 +1013,16 @@ function openConversation(contact, focus = "title") {
       cacheBytes: 0, previewQueue: new Set(), previewsLoading: 0,
       cursor: null, loaded: false, request: null, labels: new Map(), labelEdits: new Set(),
       labelRequest: null, labelsLoadedAt: 0, labelsRevision: 0,
-      ownerAccountId: contact.ownerAccountId, phone: contact.phone,
+      ownerAccountId: contact.ownerAccountId, phone: contact.phone, archived: contact.archived === true,
     };
     ui.messages.replaceChildren();
     ui.log.scrollTop = 0;
     ui.older.hidden = true;
     note(ui.threadStatus);
+    note(ui.threadArchiveStatus);
     ui.labelList.replaceChildren();
+  } else if (typeof contact.archived === "boolean") {
+    state.active.archived = contact.archived;
   }
   const thread = state.active;
   ui.workspace.dataset.view = "thread";
@@ -881,7 +1078,7 @@ function labelOption(thread, label, grouped) {
   check.type = "checkbox";
   check.dataset.label = key;
   check.checked = label.assigned === true;
-  check.disabled = label.editable === false;
+  check.disabled = label.editable === false || !accountFor(label.accountId);
   check.setAttribute("aria-disabled", String(pending || check.disabled));
   const content = make("span", "conversation-label-option-content");
   const account = accountCaption(accountFor(label.accountId)) || label.accountId;
@@ -918,7 +1115,7 @@ function renderLabelOptions(thread) {
 async function loadCustomerLabels(thread, edit = false) {
   if (state.active !== thread || !thread.inboxKey) return;
   if (edit) {
-    ui.createLabel.hidden = !thread.contact.customerId || !thread.ownerAccountId;
+    ui.createLabel.hidden = !thread.contact.customerId || !accountFor(thread.ownerAccountId);
     ui.createLabelSave.disabled = Boolean(thread.creatingLabel);
     ui.createLabel.reset();
     renderLabelOptions(thread);
@@ -957,7 +1154,7 @@ async function loadCustomerLabels(thread, edit = false) {
 
 async function setConversationLabel(thread, label, assigned) {
   const key = accountLabelKey(label);
-  if (thread.labelEdits.has(key) || label.editable === false || label.assigned === assigned) return;
+  if (thread.labelEdits.has(key) || label.editable === false || !accountFor(label.accountId) || label.assigned === assigned) return;
   const session = state.session;
   const revision = thread.labelsRevision;
   const current = () => state.session === session && state.active === thread && thread.labelsRevision === revision;
@@ -1320,7 +1517,7 @@ function renderMessages(thread, { more = false, first = false } = {}) {
     }
     const { meta } = view;
     meta.replaceChildren();
-    const origin = accountCaption(accountFor(message.account_id)) || "Conta não identificada";
+    const origin = accountCaption(displayAccountFor(message.account_id)) || "Conta não identificada";
     meta.append(make("span", "conversation-message-origin", (outbound ? "Enviado por: " : "Recebido por: ") + origin));
     if (date) {
       const time = make("time", "", clock.format(date));
@@ -1404,6 +1601,7 @@ function updateThread(thread, data, first) {
     thread.inboxKey = data.key || thread.contact.key;
     thread.replyRoute = data.reply_route;
   }
+  if (typeof data.archived === "boolean" && !state.archiveRequest) thread.archived = data.archived;
   thread.messengerReplyAvailable = data.messengerReplyAvailable === true;
   thread.contact = {
     ...thread.contact,
@@ -1448,13 +1646,18 @@ async function refreshAccounts() {
   const controller = new AbortController();
   state.accountRequest = controller;
   try {
-    const { accounts } = await request(inboxAccounts, { signal: controller.signal });
+    const { accounts, historicalAccounts = accounts } = await request(inboxAccounts, { signal: controller.signal });
     if (state.accountRequest !== controller) return;
     state.accountsLoadedAt = Date.now();
-    const changed = JSON.stringify(accounts) !== JSON.stringify(state.accounts);
+    const changed = JSON.stringify(accounts) !== JSON.stringify(state.accounts) ||
+      JSON.stringify(historicalAccounts) !== JSON.stringify(state.historicalAccounts);
     if (!changed) return;
     state.accounts = accounts;
-    ui.openNew.hidden = !state.accounts.some(account => account.provider === "BAILEYS");
+    state.historicalAccounts = historicalAccounts;
+    if (!state.archivedView && state.accountFilter !== allAccounts && !accountFor(state.accountFilter)) {
+      applyAccountFilter(allAccounts, ui.workspace.dataset.view);
+    }
+    renderArchiveView();
     renderAccounts();
     renderConversations();
     if (!state.active) return;
@@ -1481,8 +1684,9 @@ async function sendDraft() {
   const { messenger, ...destination } = target;
   const originalSession = state.session;
   const draft = draftFor(thread.contact.key);
-  const message = draft.text.trim();
-  if ((!message && !draft.media) || draft.sending) return;
+  const cta = messenger ? null : normalizeMessageCta(draft.cta);
+  const message = messageWithCta(draft.text, cta);
+  if ((!message && !draft.media) || (draft.cta && !cta) || message.length > ui.draft.maxLength || draft.sending) return;
   if (!draft.attempt) {
     const account = eligibleReplyAccounts(thread, target).find(item => item.id === thread.replyAccountId);
     if (!account) return;
@@ -1526,6 +1730,8 @@ async function sendDraft() {
         : "Envio sem confirmação. Confira o histórico desta conversa.";
     } else {
       draft.text = "";
+      draft.cta = null;
+      if (state.active === thread) ctaEditor.open = false;
       draft.media = null;
       draft.linkPreviewAccountId = null;
       draft.attempt = null;
@@ -1578,7 +1784,7 @@ ui.signOut.addEventListener("click", () => lock("Sessão encerrada.", true));
 ui.accounts.addEventListener("click", event => {
   const id = event.target.closest("button[data-account]")?.dataset.account;
   if (id !== allAccounts && !accountFor(id)) return;
-  if (id !== state.accountFilter) applyAccountFilter(id);
+  if (id !== state.accountFilter || state.archivedView) applyAccountFilter(id);
   else {
     ui.workspace.dataset.view = "list";
     ui.search.focus({ preventScroll: true });
@@ -1586,7 +1792,31 @@ ui.accounts.addEventListener("click", event => {
 });
 ui.backAccounts.addEventListener("click", () => {
   ui.workspace.dataset.view = "accounts";
-  ui.accounts.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+  const current = state.archivedView ? ui.archiveFromAccounts : ui.accounts.querySelector('[aria-pressed="true"]');
+  current?.focus({ preventScroll: true });
+});
+ui.archiveFromAccounts.addEventListener("click", () => showArchive(true));
+ui.archiveToggle.addEventListener("click", () => showArchive(!state.archivedView));
+ui.archiveOrigin.addEventListener("change", () => {
+  const value = ui.archiveOrigin.value;
+  if (!state.archivedView || value === state.archiveOrigin) return;
+  state.archiveOrigin = value;
+  note(ui.archiveStatus);
+  resetList();
+});
+ui.archiveSelect.addEventListener("click", () => {
+  if (state.archiveRequest) return;
+  state.archiveSelecting = !state.archiveSelecting;
+  state.archiveSelection.clear();
+  note(ui.archiveStatus);
+  renderConversations();
+});
+ui.archiveBulk.addEventListener("click", () => {
+  void setArchived([...state.archiveSelection], !state.archivedView);
+});
+ui.threadArchive.addEventListener("click", () => {
+  const thread = state.active;
+  if (thread?.inboxKey) void setArchived([thread.inboxKey], !thread.archived, thread);
 });
 ui.folders.addEventListener("click", event => {
   const button = event.target.closest("button[data-folder]");
@@ -1615,7 +1845,7 @@ ui.labelOptions.addEventListener("change", event => {
 ui.createLabel.addEventListener("submit", async event => {
   event.preventDefault();
   const thread = state.active;
-  if (!thread?.contact.customerId || thread.creatingLabel) return;
+  if (!thread?.contact.customerId || !accountFor(thread.ownerAccountId) || thread.creatingLabel) return;
   const name = ui.createLabelInput.value.trim();
   if (!name) return;
   const session = state.session;
@@ -1654,6 +1884,14 @@ ui.list.addEventListener("click", (event) => {
   const key = event.target.closest("button[data-key]")?.dataset.key;
   if (state.conversations.has(key)) openConversation(state.conversations.get(key));
 });
+ui.list.addEventListener("change", event => {
+  const check = event.target;
+  const key = check.dataset.archiveKey;
+  if (state.archiveRequest || !state.archiveSelecting || !state.conversations.has(key)) return;
+  if (check.checked && state.archiveSelection.size < archiveBatchLimit) state.archiveSelection.add(key);
+  else state.archiveSelection.delete(key);
+  renderConversations();
+});
 ui.moreConversations.addEventListener("click", () => void loadConversations({ more: true }));
 ui.older.addEventListener("click", () => void loadMessages({ more: true }));
 ui.back.addEventListener("click", () => {
@@ -1679,6 +1917,9 @@ function insertQuickReply(reply, accountId) {
   const target = replyTarget(thread);
   if (!target || thread.replyAccountId !== accountId) return;
   const draft = draftFor(thread.contact.key);
+  const cta = normalizeMessageCta(reply.cta);
+  if (cta || draft.cta?.accountId) draft.cta = cta ? { ...cta, accountId } : null;
+  if (cta) ctaEditor.open = true;
   const media = reply.media;
   draft.media = media && target.inboxConversationKey
     ? { ...media, id: reply.id, accountId, revision: media.sha256 } : null;
@@ -1686,6 +1927,27 @@ function insertQuickReply(reply, accountId) {
   draft.attempt = null;
   updateDraft();
 }
+function editDraftCta(remove = false) {
+  if (!replyTarget(state.active)) return;
+  const draft = draftFor(state.active.contact.key);
+  if (draft.sending || draft.attempt) return;
+  draft.cta = remove || (!ctaTitle.value && !ctaUrl.value) ? null : {
+    title: ctaTitle.value, url: ctaUrl.value, accountId: draft.cta?.accountId,
+  };
+  updateComposer();
+}
+
+for (const field of [ctaTitle, ctaUrl]) {
+  field.addEventListener("input", () => editDraftCta());
+  field.addEventListener("keydown", event => {
+    if (event.key === "Enter") event.preventDefault();
+  });
+}
+ctaRemove.addEventListener("click", () => {
+  editDraftCta(true);
+  ctaEditor.open = false;
+});
+
 ui.draftAttachmentRemove.addEventListener("click", () => {
   const thread = state.active;
   if (!thread) return;

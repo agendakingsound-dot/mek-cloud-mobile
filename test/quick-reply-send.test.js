@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { messageWithCta } from "../public/assets/message-cta.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -61,7 +62,7 @@ test("imagem e legenda saem juntas uma única vez e ficam no histórico da mesma
   const { media } = await replaceQuickReplyMedia(pool, primary.id, item.id,
     { buffer: png, mimeType: "image/png", fileName: "modelo.png" });
   const input = { accountId: primary.id, requestId: "quick-image", remoteJid: jid, phone,
-    conversationId: "phone:" + phone, content: "Legenda editada https://example.com", allowFailover: true,
+    conversationId: "phone:" + phone, content: messageWithCta("Legenda editada", { title: "Ver detalhes", url: "https://example.com/evento" }), allowFailover: true,
     quickReplyMedia: { id: item.id, revision: media.sha256, sessionId: primary.sessionId } };
   await assert.rejects(queue.enqueue({ ...input, accountId: other.id,
     quickReplyMedia: { ...input.quickReplyMedia, sessionId: other.sessionId } }), { code: "QUICK_REPLY_MEDIA_NOT_FOUND" });

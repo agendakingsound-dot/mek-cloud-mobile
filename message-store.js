@@ -4,6 +4,7 @@ import { createMediaStorage } from "./media-storage.js";
 import { extractMessageContent } from "./whatsapp-message.js";
 
 const DELIVERY_PROGRESS = ["PENDING", "SENT", "SERVER_ACK", "DELIVERED", "READ", "PLAYED"];
+export const conversationArchiveTable = "mek_inbox_conversation_archives";
 export const conversationRows = (accountParam, messagePredicate = "") => `
   WITH identity AS (
     SELECT m.id, m.account_id, m.remote_jid, m.direction, m.content, m.message_type, m.status,
@@ -75,6 +76,17 @@ function setSharedConversation(client, accountParam, predicate, values, returnRo
       SELECT DISTINCT assigned_key FROM assignments
       WHERE crm_customer_id IS NULL OR assigned_key<>inbox_key
       ORDER BY assigned_key ON CONFLICT (identity_key) DO NOTHING
+    ), promoted_archive AS (
+      INSERT INTO ${conversationArchiveTable}(conversation_id,archived_at)
+      SELECT next.assigned_key,min(saved.archived_at) FROM assignments next
+      LEFT JOIN ${conversationArchiveTable} saved ON saved.conversation_id=next.inbox_key
+        AND NOT EXISTS (SELECT 1 FROM mek_whatsapp_messages fresh
+          WHERE fresh.crm_conversation_id=saved.conversation_id AND fresh.live_inbound_at>saved.archived_at)
+      WHERE next.assigned_key LIKE 'phone:%' AND next.assigned_key<>next.inbox_key
+        AND NOT EXISTS (SELECT 1 FROM mek_whatsapp_messages existing
+          WHERE existing.crm_conversation_id=next.assigned_key)
+      GROUP BY next.assigned_key HAVING bool_and(saved.archived_at IS NOT NULL)
+      ORDER BY next.assigned_key ON CONFLICT (conversation_id) DO NOTHING
     )
     UPDATE mek_whatsapp_messages m SET crm_conversation_id=next.assigned_key
     FROM assignments next
@@ -140,9 +152,12 @@ export async function ensureMessagingAccountsSchema(pool) {
         ADD COLUMN IF NOT EXISTS lid text,
         ADD COLUMN IF NOT EXISTS message_details jsonb NOT NULL DEFAULT '{}',
         ADD COLUMN IF NOT EXISTS session_id text,
+        ADD COLUMN IF NOT EXISTS live_inbound_at timestamptz,
         ADD COLUMN IF NOT EXISTS crm_conversation_id text;
       CREATE UNIQUE INDEX IF NOT EXISTS mek_messages_account_id
         ON mek_whatsapp_messages(account_id,id);
+      CREATE INDEX IF NOT EXISTS mek_messages_conversation_live_inbound
+        ON mek_whatsapp_messages(crm_conversation_id,live_inbound_at DESC) WHERE live_inbound_at IS NOT NULL;
       CREATE TABLE IF NOT EXISTS mek_message_media (
         account_id text NOT NULL,
         message_id bigint NOT NULL,
@@ -390,15 +405,18 @@ export class MessageStore {
       const result = await client.query(
         `INSERT INTO mek_whatsapp_messages
           (account_id,direction,remote_jid,phone,whatsapp_message_id,message_type,content,status,raw_payload,
-           received_at,sent_at,created_at,updated_at,message_details,session_id)
+           received_at,sent_at,created_at,updated_at,message_details,session_id,live_inbound_at)
          VALUES ($8,$9,$1,$2,$3,$4,$5,CASE WHEN $9='OUTBOUND' THEN 'SENT' ELSE 'RECEIVED' END,$6::jsonb,
            CASE WHEN $9='INBOUND' THEN COALESCE($7::timestamptz,NOW()) END,
-           CASE WHEN $9='OUTBOUND' THEN COALESCE($7::timestamptz,NOW()) END,NOW(),NOW(),$10::jsonb,$11)
+           CASE WHEN $9='OUTBOUND' THEN COALESCE($7::timestamptz,NOW()) END,NOW(),NOW(),$10::jsonb,$11,
+           CASE WHEN $12::boolean AND $3::text IS NOT NULL
+                THEN LEAST(COALESCE($7::timestamptz,statement_timestamp()),statement_timestamp()) END)
          ON CONFLICT (account_id,whatsapp_message_id) DO NOTHING RETURNING *`,
         [
           remoteJid, phone || null, whatsappMessageId || null, messageType || "UNKNOWN", content || null,
           JSON.stringify(rawPayload || {}), occurredAt || null, this.accountId, direction, storedDetails,
           rawPayload?.channel ? null : (rawPayload?.sessionId || this.sessionId),
+          !outbound && notifyInbound,
         ],
       );
       const row = result.rows[0];

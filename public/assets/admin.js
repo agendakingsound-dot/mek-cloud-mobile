@@ -17,6 +17,7 @@ const state = {
   qr: null,
   accounts: [],
   accountDialog: null,
+  accountMaintenance: null,
   accountAction: false,
   aiSettings: null,
 };
@@ -277,11 +278,12 @@ function endAccess(message, tone = "neutral") {
   state.pairNewNumber = false;
   state.accounts = [];
   state.aiSettings = null;
+  state.accountMaintenance = null;
   quickReplyMedia.setContext(null);
   accountsPolledAt = 0;
   outboxPolledAt = 0;
   outboxRetry = null;
-  for (const id of ["accountDialog", "aiDialog", "logoutDialog"]) {
+  for (const id of ["accountDialog", "accountMaintenanceDialog", "aiDialog", "logoutDialog"]) {
     if (get(id).open) get(id).close();
   }
   get("accountSelect").replaceChildren();
@@ -538,6 +540,8 @@ function renderAccountDetails() {
   get("accountNew").disabled = updating;
   get("accountReplace").disabled = updating || !account;
   get("accountAi").disabled = updating || !account;
+  get("accountArchiveChats").disabled = updating || !account;
+  get("accountDelete").disabled = updating || account?.provider !== "BAILEYS";
   get("accountDetails").hidden = !account;
   get("accountReplacementHint").hidden = !account?.pendingPhone || !account.phone;
   renderAccountStatuses();
@@ -601,6 +605,60 @@ function openAccountDialog(kind) {
   notice("accountFormNotice", "");
   get("accountDialog").showModal();
   get(replacing ? "accountPhoneInput" : "accountNameInput").focus();
+}
+
+function openAccountMaintenance(deleting) {
+  const account = activeAccount();
+  if (!state.authorized || state.accountAction || state.action || !account) return;
+  const title = deleting ? "Excluir conta" : "Arquivar conversas";
+  state.accountMaintenance = { id: account.id, deleting };
+  get("accountMaintenanceForm").reset();
+  write(get("accountMaintenanceTitle"), title);
+  write(get("accountMaintenanceTarget"), accountCaption(account) + " · " + formattedPhone(account.phone || account.pendingPhone));
+  write(get("accountMaintenanceHelp"), deleting
+    ? "A conta sairá da operação e sua sessão será encerrada. Histórico, Clientes e dados associados ficam preservados."
+    : "As conversas elegíveis vão para Arquivadas. Conversas compartilhadas com outras contas ativas ficam na caixa.");
+  get("accountMaintenanceArchiveOption").hidden = !deleting;
+  write(get("accountMaintenanceSubmit"), title);
+  notice("accountMaintenanceNotice", "");
+  get("accountMaintenanceDialog").showModal();
+}
+
+async function submitAccountMaintenance(event) {
+  event.preventDefault();
+  const action = state.accountMaintenance;
+  if (!state.authorized || state.accountAction || !action || !get("accountMaintenanceConfirm").checked) return;
+  const revision = accessRevision;
+  const { id, deleting } = action;
+  const path = "/api/admin/accounts/" + encodeURIComponent(id);
+  state.accountAction = true;
+  get("accountMaintenanceSubmit").disabled = true;
+  get("accountMaintenanceCancel").disabled = true;
+  renderAccountDetails();
+  try {
+    const { archivedCount } = await request(deleting ? path : path + "/archive-conversations", {
+      method: deleting ? "DELETE" : "POST", token: state.token,
+      body: { confirmAccountId: id, archiveConversations: get("accountMaintenanceArchiveFirst").checked },
+    });
+    if (revision !== accessRevision) return;
+    get("accountMaintenanceDialog").close();
+    if (deleting) {
+      state.accounts = state.accounts.filter(account => account.id !== id);
+      renderAccountSelect(get("accountSelect"), state.accounts);
+      resetAccountSession();
+      if (state.accounts.length) void refreshSession();
+    }
+    notice("accountNotice", (deleting ? "Conta excluída da operação. " : "") +
+      (archivedCount ? numberFormat.format(archivedCount) + " conversa(s) arquivada(s)." : "Nenhuma conversa nova arquivada."));
+    await refreshAccounts();
+  } catch (error) {
+    if (revision === accessRevision) notice("accountMaintenanceNotice", actionError(error), "error");
+  } finally {
+    state.accountAction = false;
+    get("accountMaintenanceSubmit").disabled = false;
+    get("accountMaintenanceCancel").disabled = false;
+    renderAccountDetails();
+  }
 }
 
 const aiFields = { objective: "aiObjective", personality: "aiPersonality", prompt: "aiPrompt", rules: "aiRules", context: "aiContext" };
@@ -676,6 +734,13 @@ get("accountSelect").addEventListener("change", () => {
 });
 get("accountNew").addEventListener("click", () => openAccountDialog("create"));
 get("accountReplace").addEventListener("click", () => openAccountDialog("replace"));
+get("accountArchiveChats").addEventListener("click", () => openAccountMaintenance(false));
+get("accountDelete").addEventListener("click", () => openAccountMaintenance(true));
+get("accountMaintenanceCancel").addEventListener("click", () => get("accountMaintenanceDialog").close());
+get("accountMaintenanceDialog").addEventListener("cancel", event => {
+  if (state.accountAction) event.preventDefault();
+});
+get("accountMaintenanceForm").addEventListener("submit", submitAccountMaintenance);
 get("accountCancel").addEventListener("click", () => get("accountDialog").close());
 get("accountDialog").addEventListener("cancel", (event) => {
   if (state.accountAction) event.preventDefault();

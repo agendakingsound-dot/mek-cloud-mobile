@@ -11,6 +11,7 @@ const replyFields = `reply.id::text,reply.shortcut,reply.message,
     'type','IMAGE','mimeType',reply.media_mime_type,'fileName',reply.media_file_name,
     'size',octet_length(reply.media_bytes),'source','LOCAL','sha256',reply.media_sha256
   ) END AS media,
+  reply.cta,
   'unavailable_from_provider' AS "mediaSyncStatus"`;
 
 function validId(id) {
@@ -124,7 +125,8 @@ export async function ensureQuickRepliesSchema(pool) {
       ADD COLUMN IF NOT EXISTS media_bytes bytea,
       ADD COLUMN IF NOT EXISTS media_mime_type text,
       ADD COLUMN IF NOT EXISTS media_file_name text,
-      ADD COLUMN IF NOT EXISTS media_sha256 text`);
+      ADD COLUMN IF NOT EXISTS media_sha256 text,
+      ADD COLUMN IF NOT EXISTS cta jsonb`);
 }
 
 export async function saveWhatsAppQuickReply(pool, accountId, sessionId, event) {
@@ -162,6 +164,20 @@ export async function listQuickReplies(pool, accountId) {
     WHERE reply.account_id=$1 AND reply.active
     ORDER BY lower(reply.shortcut),reply.id`, [accountId]);
   return rows;
+}
+
+export async function setQuickReplyCta(pool, accountId, id, cta) {
+  if (!validId(id)) return null;
+  const { rows } = await pool.query(`
+    WITH current_account AS (
+      SELECT id,session_id FROM mek_accounts WHERE id=$1 AND retired_at IS NULL FOR SHARE
+    )
+    UPDATE mek_quick_replies reply SET cta=$3::jsonb,updated_at=now()
+    FROM current_account account
+    WHERE (account.id,account.session_id)=(reply.account_id,reply.session_id)
+      AND reply.id=$2 AND reply.active
+    RETURNING ${replyFields}`, [accountId, id, cta]);
+  return rows[0] ?? null;
 }
 
 async function writeQuickReplyMedia(pool, accountId, id, media) {

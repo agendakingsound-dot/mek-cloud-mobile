@@ -1,4 +1,4 @@
-import { AccountsStore, PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
+import { AccountError, AccountsStore, PRIMARY_ACCOUNT_ID } from "./accounts-store.js";
 import { PostgresAuthStore } from "./auth-store.js";
 import { MessageStore } from "./message-store.js";
 import { MetaChannels } from "./meta-channels.js";
@@ -20,17 +20,29 @@ export class AccountRegistry {
     this.managerFactory = managerFactory || ((...args) => new WhatsAppManager(...args));
     this.entries = new Map();
     this.transitions = new Map();
+    this.retiredAccountIds = new Set();
   }
 
   async refresh() {
-    const accounts = await this.store.list();
+    const accounts = await this.store.list({ includeRetired: true });
+    for (const row of accounts) {
+      if (row.retiredAt) this.retiredAccountIds.add(row.id);
+    }
     await Promise.allSettled(accounts.map(async row => {
+      if (this.retiredAccountIds.has(row.id)) {
+        const context = this.entries.get(row.id);
+        if (context) await this.retire(context);
+        return;
+      }
       const context = await this.resolve(row);
       await context.messageStore.expirePending();
     }));
   }
 
   async resolve(row) {
+    if (row.retiredAt || this.retiredAccountIds.has(row.id)) {
+      throw new AccountError("ACCOUNT_NOT_FOUND", "Conta MEK não encontrada.", 404);
+    }
     const pending = this.transitions.get(row.id);
     if (pending) {
       await pending;
@@ -63,7 +75,11 @@ export class AccountRegistry {
         pendingPairing: Boolean(row.pendingPhone),
         onSessionConfirmed: async phone => {
           if (context.retiring) throw new Error("A sessão de pareamento foi encerrada.");
-          if (context.phone === phone && !context.pendingPhone) return;
+          if (context.phone === phone && !context.pendingPhone) {
+            const active = await this.store.get(accountId);
+            if (managedSessionId(active) !== sessionId) throw new Error("A sessão de pareamento foi encerrada.");
+            return;
+          }
           const confirmed = await this.store.confirmNumber(accountId, sessionId, phone);
           Object.assign(context, confirmed, { sessionId });
           manager.pairingPhone = confirmed.phone;
@@ -111,12 +127,42 @@ export class AccountRegistry {
   }
 
   async retire(context) {
+    if (context.retirement) return context.retirement;
     context.retiring = true;
     clearInterval(context.worker);
     clearInterval(context.automationWorker);
-    if (context.manager.retireConnection) await context.manager.retireConnection();
-    await context.initialization;
-    if (this.entries.get(context.id) === context) this.entries.delete(context.id);
+    context.retirement = (async () => {
+      if (context.manager.retireConnection) await context.manager.retireConnection();
+      await context.initialization;
+      if (this.entries.get(context.id) === context) this.entries.delete(context.id);
+    })().finally(() => { context.retirement = null; });
+    return context.retirement;
+  }
+
+  async deactivate(id, archive) {
+    if (this.transitions.has(id)) {
+      throw new AccountError("ACCOUNT_BUSY", "A conta está sendo atualizada. Aguarde e tente novamente.", 409);
+    }
+    const context = this.entries.get(id);
+    if (context) context.retiring = true;
+    const transition = (async () => {
+      let result;
+      try {
+        result = await this.store.retire(id, archive);
+      } catch (error) {
+        if (context && !this.retiredAccountIds.has(id)) context.retiring = false;
+        throw error;
+      }
+      this.retiredAccountIds.add(id);
+      if (context) await this.retire(context);
+      return result;
+    })();
+    this.transitions.set(id, transition);
+    try {
+      return await transition;
+    } finally {
+      this.transitions.delete(id);
+    }
   }
 
   async replace(context, phone) {

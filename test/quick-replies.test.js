@@ -5,7 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { processSyncAction } from "@whiskeysockets/baileys";
 import pg from "pg";
-import { ensureQuickRepliesSchema, listQuickReplies, saveWhatsAppQuickReply } from "../quick-replies.js";
+import { ensureQuickRepliesSchema, listQuickReplies, saveWhatsAppQuickReply, setQuickReplyCta } from "../quick-replies.js";
 import { WhatsAppManager } from "../whatsapp.js";
 
 test("Baileys encaminha a resposta rápida da sessão sem enviar mensagens", async () => {
@@ -54,8 +54,8 @@ test("PostgreSQL conserva o ID em edição, replay e reload, isolado pela conta 
   const schema = "mek_quick_reply_test_" + randomUUID().replaceAll("-", "");
   await db.query(`BEGIN; CREATE SCHEMA ${schema}; SET LOCAL search_path TO ${schema};
     CREATE TABLE mek_accounts(id text PRIMARY KEY, session_id text NOT NULL, provider text NOT NULL,
-      pending_session_id text);
-    INSERT INTO mek_accounts VALUES ('a','s1','BAILEYS',NULL),('b','s2','BAILEYS',NULL)`);
+      pending_session_id text, retired_at timestamptz);
+    INSERT INTO mek_accounts (id,session_id,provider) VALUES ('a','s1','BAILEYS'),('b','s2','BAILEYS')`);
   await ensureQuickRepliesSchema(db);
   const reply = { providerId: "100", providerTimestamp: "101", shortcut: "/dep", message: "Primeira versão" };
   await saveWhatsAppQuickReply(db, "a", "s1", reply);
@@ -64,16 +64,20 @@ test("PostgreSQL conserva o ID em edição, replay e reload, isolado pela conta 
   const [original] = await listQuickReplies(db, "a");
   assert.deepEqual(await listQuickReplies(db, "a"), [{
     id: original.id, shortcut: "dep", message: "Primeira versão",
-    media: null, mediaSyncStatus: "unavailable_from_provider",
+    media: null, cta: null, mediaSyncStatus: "unavailable_from_provider",
   }]);
   assert.equal((await listQuickReplies(db, "b"))[0].message, "Resposta de outra conta");
+
+  const cta = { title: "Ver detalhes", url: "https://example.com/evento" };
+  assert.equal(await setQuickReplyCta(db, "b", original.id, cta), null);
+  assert.deepEqual((await setQuickReplyCta(db, "a", original.id, cta)).cta, cta);
 
   const edited = { ...reply, providerTimestamp: "102", message: "Nova versão" };
   await saveWhatsAppQuickReply(db, "a", "s1", edited);
   await saveWhatsAppQuickReply(db, "a", "s1", edited);
   await saveWhatsAppQuickReply(db, "a", "s1", reply);
   await ensureQuickRepliesSchema(db);
-  assert.deepEqual(await listQuickReplies(db, "a"), [{ ...original, message: "Nova versão" }]);
+  assert.deepEqual(await listQuickReplies(db, "a"), [{ ...original, message: "Nova versão", cta }]);
 
   await saveWhatsAppQuickReply(db, "a", "s1", { providerId: "100", providerTimestamp: "103", deleted: true });
   await saveWhatsAppQuickReply(db, "a", "s1", edited);

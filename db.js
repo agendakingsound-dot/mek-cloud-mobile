@@ -4,6 +4,7 @@ import { ensureMessagingAccountsSchema } from "./message-store.js";
 import { ensureOutboundQueueSchema } from "./outbound-queue.js";
 import { ensureAutomationSchema } from "./automation-store.js";
 import { ensureQuickRepliesSchema } from "./quick-replies.js";
+import { ensureConversationArchiveSchema } from "./inbox-store.js";
 
 const { Pool } = pg;
 
@@ -103,6 +104,7 @@ export async function ensureSchema(pool, accountOptions = {}) {
   `);
 
   await ensureAccountsSchema(pool, accountOptions);
+  await ensureConversationArchiveSchema(pool);
   await ensureMessagingAccountsSchema(pool);
   await ensureOutboundQueueSchema(pool);
   await ensureCustomerLabelsSchema(pool);

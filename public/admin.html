@@ -70,6 +70,8 @@
             <button type="button" class="button button-secondary" id="accountNew">Nova conta</button>
             <button type="button" class="button button-secondary" id="accountReplace" disabled>Substituir número</button>
             <button type="button" class="button button-secondary" id="accountAi" disabled>Perfil de IA</button>
+            <button type="button" class="button button-secondary" id="accountArchiveChats" disabled>Arquivar conversas</button>
+            <button type="button" class="button button-secondary" id="accountDelete" disabled>Excluir conta</button>
           </div>
         </div>
         <dl class="admin-session-details admin-account-data" id="accountDetails" hidden>
@@ -212,6 +214,23 @@
       <div class="admin-actions">
         <button type="button" class="button button-secondary" id="accountCancel">Cancelar</button>
         <button type="submit" class="button button-primary" id="accountSave">Vincular</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="admin-dialog" id="accountMaintenanceDialog" aria-labelledby="accountMaintenanceTitle">
+    <form id="accountMaintenanceForm">
+      <h2 id="accountMaintenanceTitle"></h2>
+      <p id="accountMaintenanceTarget"></p>
+      <p class="form-help" id="accountMaintenanceHelp"></p>
+      <label class="account-check" id="accountMaintenanceArchiveOption" hidden>
+        <input type="checkbox" id="accountMaintenanceArchiveFirst"> Arquivar conversas elegíveis antes da exclusão
+      </label>
+      <label class="account-check"><input type="checkbox" id="accountMaintenanceConfirm" required> Confirmo a operação nesta conta</label>
+      <p class="admin-notice" id="accountMaintenanceNotice" role="status" hidden></p>
+      <div class="admin-actions">
+        <button type="button" class="button button-secondary" id="accountMaintenanceCancel">Cancelar</button>
+        <button type="submit" class="button button-primary" id="accountMaintenanceSubmit"></button>
       </div>
     </form>
   </dialog>

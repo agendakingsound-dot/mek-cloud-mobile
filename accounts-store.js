@@ -9,7 +9,8 @@ const defaultLabels = [
 ];
 
 const accountFields = `id, name, phone, provider,
-  session_id AS "sessionId", lock_key AS "lockKey", pending_phone AS "pendingPhone", pending_session_id AS "pendingSessionId"`;
+  session_id AS "sessionId", lock_key AS "lockKey", pending_phone AS "pendingPhone",
+  pending_session_id AS "pendingSessionId", retired_at AS "retiredAt"`;
 const profileKeys = ["prompt", "personality", "objective", "rules", "context"];
 const phonePattern = new RegExp(PHONE_PATTERN);
 
@@ -24,7 +25,7 @@ export class AccountError extends Error {
 export async function ensureAccountsSchema(pool, { legacySession = "primary", legacyPhone = null } = {}) {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS mek_accounts (
-      id text PRIMARY KEY, name text NOT NULL, phone text UNIQUE,
+      id text PRIMARY KEY, name text NOT NULL, phone text,
       provider text NOT NULL DEFAULT 'BAILEYS',
       session_id text NOT NULL UNIQUE, lock_key text NOT NULL UNIQUE,
       created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
@@ -47,16 +48,23 @@ export async function ensureAccountsSchema(pool, { legacySession = "primary", le
     CREATE UNIQUE INDEX IF NOT EXISTS mek_labels_local_name ON mek_labels(account_id,lower(name)) WHERE NOT remote_only;
     DROP INDEX IF EXISTS mek_labels_name;
   `);
-  await pool.query(`INSERT INTO mek_accounts(id,name,phone,session_id,lock_key)
-    SELECT $1,'MEK Principal',COALESCE($2,(SELECT phone FROM mek_whatsapp_state WHERE session_id=$3 AND phone ~ '^[1-9][0-9]{9,14}$')),
-      $3,$3 ON CONFLICT (id) DO NOTHING`, [PRIMARY_ACCOUNT_ID, legacyPhone, legacySession]);
   await pool.query(`
     SELECT pg_advisory_xact_lock(hashtext('mek_account_phone_schema'));
     ALTER TABLE mek_accounts ADD COLUMN IF NOT EXISTS pending_phone text,
-      ADD COLUMN IF NOT EXISTS pending_session_id text;
-    CREATE UNIQUE INDEX IF NOT EXISTS mek_accounts_pending_phone ON mek_accounts(pending_phone) WHERE pending_phone IS NOT NULL;
+      ADD COLUMN IF NOT EXISTS pending_session_id text,
+      ADD COLUMN IF NOT EXISTS retired_at timestamptz;
+    ALTER TABLE mek_accounts DROP CONSTRAINT IF EXISTS mek_accounts_phone_key;
+    DROP INDEX IF EXISTS mek_accounts_pending_phone;
+    CREATE UNIQUE INDEX IF NOT EXISTS mek_accounts_active_phone ON mek_accounts(phone)
+      WHERE retired_at IS NULL AND phone IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS mek_accounts_active_pending_phone ON mek_accounts(pending_phone)
+      WHERE retired_at IS NULL AND pending_phone IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS mek_accounts_pending_session ON mek_accounts(pending_session_id) WHERE pending_session_id IS NOT NULL;
   `);
+  await pool.query(`INSERT INTO mek_accounts(id,name,phone,session_id,lock_key)
+    SELECT $1,'MEK Principal',COALESCE($2,(SELECT phone FROM mek_whatsapp_state WHERE session_id=$3 AND phone ~ '^[1-9][0-9]{9,14}$')),
+      $3,$3 WHERE NOT EXISTS (SELECT 1 FROM mek_accounts WHERE id=$1)
+      ON CONFLICT (id) DO NOTHING`, [PRIMARY_ACCOUNT_ID, legacyPhone, legacySession]);
 }
 
 async function seedLabels(queryable, accountId) {
@@ -199,7 +207,7 @@ async function reconcileMirroredLabel(client, { accountId, sessionId, customerId
 }
 
 function conflict(error) {
-  if (error.code === "23505" && ["mek_accounts_phone_key", "mek_accounts_pending_phone"].includes(error.constraint)) return numberInUse();
+  if (error.code === "23505" && ["mek_accounts_active_phone", "mek_accounts_active_pending_phone"].includes(error.constraint)) return numberInUse();
   return error;
 }
 
@@ -222,12 +230,14 @@ async function lockPhone(client, phone) {
 }
 
 async function assertPhoneAvailable(client, phone, id) {
-  const {rowCount} = await client.query(`SELECT 1 FROM mek_accounts WHERE id<>$2 AND (phone=$1 OR pending_phone=$1)`, [phone, id]);
+  const {rowCount} = await client.query(`SELECT 1 FROM mek_accounts
+    WHERE retired_at IS NULL AND id<>$2 AND (phone=$1 OR pending_phone=$1)`, [phone, id]);
   if (rowCount) throw numberInUse();
 }
 
-async function lockAccount(client, id) {
-  const {rows: [account]} = await client.query(`SELECT ${accountFields} FROM mek_accounts WHERE id=$1 FOR UPDATE`, [id]);
+async function lockAccount(client, id, { includeRetired = false } = {}) {
+  const {rows: [account]} = await client.query(`SELECT ${accountFields} FROM mek_accounts
+    WHERE id=$1 AND ($2 OR retired_at IS NULL) FOR UPDATE`, [id, includeRetired]);
   if (!account) throw new AccountError("ACCOUNT_NOT_FOUND", "Conta MEK não encontrada.", 404);
   return account;
 }
@@ -241,14 +251,15 @@ export class AccountsStore {
     this.pool = pool;
   }
 
-  async list() {
-    const {rows} = await this.pool.query(`SELECT ${accountFields} FROM mek_accounts ORDER BY (id=$1) DESC,created_at,id`,
-      [PRIMARY_ACCOUNT_ID]);
+  async list({ includeRetired = false } = {}) {
+    const {rows} = await this.pool.query(`SELECT ${accountFields} FROM mek_accounts
+      WHERE $2 OR retired_at IS NULL ORDER BY (id=$1) DESC,created_at,id`, [PRIMARY_ACCOUNT_ID, includeRetired]);
     return rows;
   }
 
-  async get(id) {
-    const {rows: [account]} = await this.pool.query(`SELECT ${accountFields} FROM mek_accounts WHERE id=$1`, [id]);
+  async get(id, { includeRetired = false } = {}) {
+    const {rows: [account]} = await this.pool.query(`SELECT ${accountFields} FROM mek_accounts
+      WHERE id=$1 AND ($2 OR retired_at IS NULL)`, [id, includeRetired]);
     if (!account) throw new AccountError("ACCOUNT_NOT_FOUND", "Conta MEK não encontrada.", 404);
     return account;
   }
@@ -281,6 +292,24 @@ export class AccountsStore {
       await seedLabels(client, id);
       await initialize?.(client, id);
       return account;
+    });
+  }
+
+  async archiveConversations(id, archive) {
+    return this.transact(async client => {
+      await lockAccount(client, id);
+      return archive(client, id);
+    });
+  }
+
+  async retire(id, archive) {
+    return this.transact(async client => {
+      const current = await lockAccount(client, id, { includeRetired: true });
+      if (current.retiredAt) return { account: current, archivedCount: 0 };
+      const {rows: [account]} = await client.query(`UPDATE mek_accounts SET retired_at=now(),updated_at=now()
+        WHERE id=$1 RETURNING ${accountFields}`, [id]);
+      const archived = archive ? await archive(client, id) : null;
+      return { account, archivedCount: archived?.count ?? 0 };
     });
   }
 

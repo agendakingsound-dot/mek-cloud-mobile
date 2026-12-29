@@ -1,3 +1,5 @@
+import { messageWithCta, normalizeMessageCta } from "./message-cta.js";
+
 const endpoint = "/api/admin/inbox/quick-replies";
 const imageTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 const imageExtensions = new Map([
@@ -41,7 +43,7 @@ function imageSize(bytes) {
 async function request(url, token, controller, { method = "GET", body, contentType } = {}) {
   const headers = { Accept: "application/json", Authorization: "Bearer " + token };
   if (contentType) headers["Content-Type"] = contentType;
-  if (body) headers["X-File-Name"] = encodeURIComponent(body.name);
+  if (body?.name) headers["X-File-Name"] = encodeURIComponent(body.name);
   const timeout = setTimeout(() => controller.abort(), 25000);
   try {
     const response = await fetch(url, { method, headers, body, signal: controller.signal, cache: "no-store" });
@@ -81,6 +83,62 @@ export function createQuickReplyMedia({ panel, dialog, onUnauthorized }) {
     return path + "?" + new URLSearchParams({ accountId });
   }
 
+  function renderCtaEditor(reply) {
+    const editor = document.createElement("details");
+    const form = document.createElement("form");
+    const title = document.createElement("input");
+    const url = document.createElement("input");
+    title.maxLength = 60;
+    url.maxLength = 2048;
+    url.inputMode = "url";
+    title.value = reply.cta?.title ?? "";
+    url.value = reply.cta?.url ?? "";
+    const titleField = element("label", "Título", "field");
+    const urlField = element("label", "URL HTTPS", "field");
+    titleField.append(title);
+    urlField.append(url);
+    const preview = element("p", reply.cta ? messageWithCta("", reply.cta) : "", "form-help");
+    preview.setAttribute("aria-live", "polite");
+    const save = element("button", "Salvar link", "button button-secondary");
+    const remove = element("button", "Remover link", "button button-quiet");
+    remove.type = "button";
+    remove.hidden = !reply.cta;
+    form.append(titleField, urlField, preview, save, remove);
+    editor.append(element("summary", reply.cta ? "Editar botão/link" : "Adicionar botão/link"), form);
+    let busy = false;
+    const currentCta = () => normalizeMessageCta({ title: title.value, url: url.value });
+    form.addEventListener("input", () => {
+      const cta = currentCta();
+      preview.textContent = cta ? messageWithCta("", cta) : "Informe um título e uma URL HTTPS válida.";
+    });
+    async function persist(cta) {
+      if (!scope || busy) return;
+      const current = scope;
+      busy = save.disabled = remove.disabled = true;
+      try {
+        const url = endpoint + "/" + encodeURIComponent(reply.id) + "/cta?" + new URLSearchParams({ accountId: current.id });
+        await request(url, current.token, new AbortController(), {
+          method: "PATCH", contentType: "application/json", body: JSON.stringify({ cta }),
+        });
+        if (scope?.id === current.id && scope?.token === current.token) await loadReplies("Link atualizado.");
+      } catch (error) {
+        if (scope?.id !== current.id || scope?.token !== current.token) return;
+        if (error.status === 401) onUnauthorized();
+        else preview.textContent = "Não foi possível salvar o link.";
+      } finally {
+        busy = save.disabled = remove.disabled = false;
+      }
+    }
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const cta = currentCta();
+      if (cta) void persist(cta);
+      else preview.textContent = "Informe um título e uma URL HTTPS válida.";
+    });
+    remove.addEventListener("click", () => { void persist(null); });
+    return editor;
+  }
+
   function renderReply(reply) {
     const item = document.createElement("li");
     const content = element("div", "", "admin-quick-reply-content");
@@ -96,6 +154,7 @@ export function createQuickReplyMedia({ panel, dialog, onUnauthorized }) {
       const info = [origin, reply.media.fileName, imageSize(reply.media.size)].filter(Boolean).join(" · ");
       content.append(element("p", info, "form-help admin-quick-reply-file"));
     }
+    content.append(renderCtaEditor(reply));
     item.append(content);
     if (!reply.media || local) {
       const actions = element("div", "", "admin-actions");

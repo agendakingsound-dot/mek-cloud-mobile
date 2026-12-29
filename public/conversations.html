@@ -51,20 +51,33 @@
         <h2 id="conversation-accounts-title">Contas</h2>
         <ul class="conversation-list" id="conversation-accounts"></ul>
         <p id="conversation-accounts-status" class="conversation-note" role="status"></p>
+        <button id="conversation-archive-from-accounts" class="button button-quiet conversation-archive-from-accounts" type="button">Arquivadas</button>
         <a class="admin-text-link" href="/">Gerenciar contas</a>
       </aside>
       <aside class="conversation-sidebar" aria-labelledby="conversation-list-title">
         <div class="conversation-sidebar-head">
           <button id="back-to-accounts" class="button button-secondary conversation-accounts-back" type="button">Contas</button>
-          <h2 id="conversation-list-title">Histórico</h2>
+          <div class="conversation-list-heading">
+            <h2 id="conversation-list-title">Histórico</h2>
+            <button id="conversation-archive-toggle" class="button button-quiet conversation-archive-toggle" type="button" aria-pressed="false">Arquivadas</button>
+          </div>
           <p id="conversation-account-name" class="conversation-note"></p>
           <label class="field conversation-search">
             <span class="conversation-visually-hidden">Buscar na lista de conversas</span>
             <input id="conversation-search" type="search" placeholder="Buscar pelo número ou mensagem" maxlength="100" autocomplete="off">
           </label>
-          <nav class="conversation-folders" aria-label="Pastas de conversas">
+          <nav id="conversation-folder-nav" class="conversation-folders" aria-label="Pastas de conversas">
             <ul id="conversation-folders" class="conversation-folder-list"></ul>
           </nav>
+          <label id="conversation-archive-origin-field" class="field conversation-archive-origin" hidden>
+            <span>Conta original</span>
+            <select id="conversation-archive-origin"></select>
+          </label>
+          <div class="conversation-archive-actions">
+            <button id="conversation-archive-select" class="button button-quiet" type="button" aria-pressed="false" hidden>Selecionar</button>
+            <button id="conversation-archive-bulk" class="button button-secondary" type="button" hidden>Arquivar selecionadas</button>
+          </div>
+          <p id="conversation-archive-status" class="conversation-note" role="status"></p>
           <p id="conversation-folders-status" class="conversation-note" role="status"></p>
           <p id="conversation-list-status" class="conversation-note" role="status"></p>
         </div>
@@ -86,7 +99,9 @@
             <div>
               <h2 id="conversation-thread-title" tabindex="-1"></h2>
               <p id="conversation-thread-detail"></p>
+              <p id="conversation-thread-archive-status" class="conversation-note" role="status"></p>
             </div>
+            <button id="conversation-thread-archive" class="button button-quiet conversation-thread-archive" type="button" hidden>Arquivar</button>
           </header>
           <div class="conversation-labels" id="conversation-labels" hidden>
             <ul id="conversation-label-list" aria-label="Etiquetas do cliente"></ul>
@@ -123,6 +138,13 @@
               </div>
               <button id="conversation-draft-link-preview-remove" type="button" class="button button-secondary">Remover prévia</button>
             </div>
+            <details id="conversation-cta" class="conversation-cta">
+              <summary>Adicionar botão</summary>
+              <label class="field"><span>Título</span><input id="conversation-cta-title" maxlength="60" placeholder="Ver detalhes"></label>
+              <label class="field"><span>URL HTTPS</span><input id="conversation-cta-url" type="text" inputmode="url" maxlength="2048" placeholder="https://"></label>
+              <p id="conversation-cta-preview" class="conversation-note" aria-live="polite"></p>
+              <button id="conversation-cta-remove" type="button" class="button button-secondary" hidden>Remover link</button>
+            </details>
             <div id="conversation-draft-area" class="conversation-draft-area">
               <label class="field">
                 <span class="conversation-visually-hidden">Mensagem</span>

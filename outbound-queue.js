@@ -131,7 +131,7 @@ export class OutboundQueue {
         "  crm_conversation_id,dispatch_original_account_id,dispatch_request_id,dispatch_required_session_id," +
         "  dispatch_allow_failover,dispatch_next_at,message_details)" +
         " SELECT a.id,COALESCE(a.pending_session_id,a.session_id),$2,'OUTBOUND',$3,$4,$11,$5,$6,'PENDING'," +
-        "  $7,a.id,$8,$9,$10,now(),$12::jsonb FROM mek_accounts a WHERE a.id=$1" +
+        "  $7,a.id,$8,$9,$10,now(),$12::jsonb FROM mek_accounts a WHERE a.id=$1 AND a.retired_at IS NULL" +
         " AND (NOT $13::boolean OR (a.session_id=$9 AND a.pending_session_id IS NULL)) RETURNING *",
         [accountId, generateRequestId(), target.remoteJid, target.phone, content, generateMessageIDV2(),
           target.conversationId, requestId, sessionId, !quickReplyMedia && allowFailover === true && Boolean(target.phone),
@@ -201,7 +201,7 @@ export class OutboundQueue {
         " 'outcome','SELECTED','accountId',$3::text,'at',now()," +
         " 'failoverReason',CASE WHEN m.dispatch_original_account_id<>$3 THEN 'ORIGINAL_ACCOUNT_OFFLINE' END)" +
         " FROM mek_accounts a WHERE m.id=$1 AND m.dispatch_claim_token=$2 AND m.status='PROCESSING'" +
-        " AND m.dispatch_claim_until>now() AND m.sent_at IS NULL AND a.id=$3" +
+        " AND m.dispatch_claim_until>now() AND m.sent_at IS NULL AND a.id=$3 AND a.retired_at IS NULL" +
         " AND COALESCE(a.pending_session_id,a.session_id)=$4" +
         " AND (m.dispatch_required_session_id IS NULL OR (m.dispatch_required_session_id=$4 AND m.account_id=$3))" +
         " RETURNING m.*",
