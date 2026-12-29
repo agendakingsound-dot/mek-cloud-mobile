@@ -24,6 +24,8 @@ export async function ensureOutboundQueueSchema(pool) {
     " (dispatch_original_account_id,dispatch_request_id) WHERE dispatch_original_account_id IS NOT NULL;" +
     " CREATE INDEX IF NOT EXISTS mek_outbound_queue_due ON mek_whatsapp_messages (dispatch_next_at,id)" +
     " WHERE dispatch_original_account_id IS NOT NULL AND status IN ('PENDING','RETRY_WAIT');" +
+    " CREATE INDEX IF NOT EXISTS mek_outbound_cta_due ON mek_whatsapp_messages (dispatch_next_at,id)" +
+    " WHERE dispatch_original_account_id IS NOT NULL AND status='CTA_PENDING';" +
     " CREATE INDEX IF NOT EXISTS mek_outbound_queue_leases ON mek_whatsapp_messages (dispatch_claim_until,id)" +
     " WHERE dispatch_original_account_id IS NOT NULL AND status='PROCESSING';",
   );
@@ -83,13 +85,15 @@ export class OutboundQueue {
   }
 
   async enqueue({ accountId, requestId, phone, remoteJid, content, conversationId, allowFailover = false,
-    requiredSessionId = null, quickReplyMedia = null, quickReplyLinkPreview = false }) {
+    requiredSessionId = null, quickReplyMedia = null, quickReplyLinkPreview = false, cta = null }) {
     const target = targetForQueue(phone, remoteJid, conversationId, requiredSessionId);
     const sessionId = quickReplyMedia?.sessionId ?? target.requiredSessionId;
     const messageType = quickReplyMedia ? "IMAGE" : "TEXT";
     const details = quickReplyMedia ? {
       quickReplyId: quickReplyMedia.id, quickReplyMediaRevision: quickReplyMedia.revision, caption: content,
-    } : quickReplyLinkPreview ? { quickReplyLinkPreview: true } : {};
+    } : quickReplyLinkPreview && !cta ? { quickReplyLinkPreview: true } : {};
+    // CTA_PENDING keeps older workers from claiming native messages during a rollback.
+    if (cta) details.cta = cta;
     const store = new MessageStore(this.pool, { accountId });
     return store.identity.transaction(async client => {
       await store.identity.lock(client);
@@ -106,7 +110,9 @@ export class OutboundQueue {
           (existing.dispatch_original_account_id && existing.dispatch_required_session_id !== sessionId) ||
           (quickReplyMedia && (existing.message_details?.quickReplyId !== quickReplyMedia.id ||
             existing.message_details?.quickReplyMediaRevision !== quickReplyMedia.revision)) ||
-          (!quickReplyMedia && Boolean(existing.message_details?.quickReplyLinkPreview) !== quickReplyLinkPreview);
+          Boolean(existing.message_details?.cta) !== Boolean(cta) ||
+          (cta && (existing.message_details?.cta?.title !== cta.title || existing.message_details?.cta?.url !== cta.url)) ||
+          (!quickReplyMedia && Boolean(existing.message_details?.quickReplyLinkPreview) !== Boolean(quickReplyLinkPreview && !cta));
         return { message: existing, duplicate: true, conflict: Boolean(conflict) };
       }
 
@@ -130,12 +136,12 @@ export class OutboundQueue {
         " (account_id,session_id,request_id,direction,remote_jid,phone,message_type,content,whatsapp_message_id,status," +
         "  crm_conversation_id,dispatch_original_account_id,dispatch_request_id,dispatch_required_session_id," +
         "  dispatch_allow_failover,dispatch_next_at,message_details)" +
-        " SELECT a.id,COALESCE(a.pending_session_id,a.session_id),$2,'OUTBOUND',$3,$4,$11,$5,$6,'PENDING'," +
+        " SELECT a.id,COALESCE(a.pending_session_id,a.session_id),$2,'OUTBOUND',$3,$4,$11,$5,$6,$14," +
         "  $7,a.id,$8,$9,$10,now(),$12::jsonb FROM mek_accounts a WHERE a.id=$1 AND a.retired_at IS NULL" +
         " AND (NOT $13::boolean OR (a.session_id=$9 AND a.pending_session_id IS NULL)) RETURNING *",
         [accountId, generateRequestId(), target.remoteJid, target.phone, content, generateMessageIDV2(),
           target.conversationId, requestId, sessionId, !quickReplyMedia && allowFailover === true && Boolean(target.phone),
-          messageType, JSON.stringify(details), Boolean(quickReplyMedia)],
+          messageType, JSON.stringify(details), Boolean(quickReplyMedia), cta ? "CTA_PENDING" : "PENDING"],
       );
       if (!inserted) throw Object.assign(new Error("Conta indisponível."),
         { code: quickReplyMedia ? "QUICK_REPLY_MEDIA_NOT_FOUND" : "ACCOUNT_NOT_FOUND" });
@@ -155,7 +161,7 @@ export class OutboundQueue {
     const { rows: [row] } = await this.pool.query(
       "WITH selected AS (" +
       " SELECT id FROM mek_whatsapp_messages WHERE dispatch_original_account_id IS NOT NULL" +
-      " AND status IN ('PENDING','RETRY_WAIT') AND dispatch_next_at<=now()" +
+      " AND status IN ('PENDING','RETRY_WAIT','CTA_PENDING') AND dispatch_next_at<=now()" +
       " AND ($1::bigint IS NULL OR id=$1) ORDER BY dispatch_next_at,id LIMIT 1 FOR UPDATE SKIP LOCKED" +
       ") UPDATE mek_whatsapp_messages m SET status='PROCESSING',updated_at=now()," +
       " error_code=NULL,error_message=NULL," +
@@ -232,10 +238,10 @@ export class OutboundQueue {
   retry(row, reason) {
     const usedAttempts = row.dispatch_attempts - row.dispatch_retry_base;
     if (usedAttempts >= this.maxAttempts) {
-      return this.finish(row, "FAILED", "RETRY_EXHAUSTED", reason + "_EXHAUSTED");
+      return this.finish(row, "FAILED", row.message_details?.cta ? "CTA_RETRY_EXHAUSTED" : "RETRY_EXHAUSTED", reason + "_EXHAUSTED");
     }
     const delay = Math.min(this.retryDelayMs * 2 ** (usedAttempts - 1), 60000);
-    return this.finish(row, "RETRY_WAIT", reason, reason, delay);
+    return this.finish(row, row.message_details?.cta ? "CTA_PENDING" : "RETRY_WAIT", reason, reason, delay);
   }
 
   async dispatch(id = null) {
@@ -263,6 +269,10 @@ export class OutboundQueue {
       await this.expireClaims(row.id);
       return this.retry(row, "WHATSAPP_NOT_CONNECTED");
     }
+    const cta = prepared.message_details?.cta;
+    if (cta && typeof account.manager.sendCtaUrl !== "function") {
+      return this.finish(prepared, "FAILED", "CTA_UNSUPPORTED_PROVIDER", "CTA_UNSUPPORTED_PROVIDER");
+    }
     let send;
     const input = { remoteJid: prepared.remote_jid, text: prepared.content, messageId: prepared.whatsapp_message_id };
     if (prepared.message_type === "IMAGE") {
@@ -277,7 +287,10 @@ export class OutboundQueue {
       try { bytes = await buffer(image.stream); }
       catch { return this.finish(prepared, "FAILED", "QUICK_REPLY_MEDIA_NOT_FOUND", "MEDIA_UNAVAILABLE"); }
       if (bytes.length !== file.size) return this.finish(prepared, "FAILED", "QUICK_REPLY_MEDIA_NOT_FOUND", "MEDIA_UNAVAILABLE");
-      send = () => account.manager.sendImage({ ...input, bytes, mimeType: file.mime_type });
+      const imageInput = { ...input, bytes, mimeType: file.mime_type };
+      send = cta ? () => account.manager.sendCtaUrl({ ...imageInput, cta }) : () => account.manager.sendImage(imageInput);
+    } else if (cta) {
+      send = () => account.manager.sendCtaUrl({ ...input, cta });
     } else {
       if (prepared.message_details?.quickReplyLinkPreview) {
         input.linkPreview = toWhatsAppLinkPreview(await getQuickReplyLinkPreview(prepared.content));
@@ -337,11 +350,12 @@ export class OutboundQueue {
 
   async retryFailed(id) {
     const { rows: [row] } = await this.pool.query(
-      "UPDATE mek_whatsapp_messages SET status='PENDING',error_code=NULL,error_message=NULL,updated_at=now()," +
+      "UPDATE mek_whatsapp_messages SET status=CASE WHEN message_details ? 'cta' THEN 'CTA_PENDING' ELSE 'PENDING' END," +
+      " error_code=NULL,error_message=NULL,updated_at=now()," +
       " dispatch_next_at=now(),dispatch_retry_base=dispatch_attempts," +
       " dispatch_audit=dispatch_audit || jsonb_build_object('attempt',dispatch_attempts,'outcome','MANUAL_RETRY','at',now())" +
       " WHERE id=$1 AND dispatch_original_account_id IS NOT NULL AND status='FAILED'" +
-      " AND error_code='RETRY_EXHAUSTED' AND sent_at IS NULL AND dispatch_claim_token IS NULL RETURNING *", [id],
+      " AND error_code IN ('RETRY_EXHAUSTED','CTA_RETRY_EXHAUSTED') AND sent_at IS NULL AND dispatch_claim_token IS NULL RETURNING *", [id],
     );
     return row || null;
   }

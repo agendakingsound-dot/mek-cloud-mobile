@@ -226,6 +226,18 @@ test("painéis e rotas administrativas funcionam com o servidor e PostgreSQL", {
     });
     assert.equal(dryRunSend.status, 409);
     assert.deepEqual(await dryRunSend.json(), { error: "MEK_DRY_RUN_BLOCKED" });
+    const ctaPath = "/api/admin/messages/cta-url";
+    const ctaOptions = {
+      method: "POST",
+      body: JSON.stringify({ phone, message: "Teste local", requestId: "panels-cta",
+        cta: { title: "Abrir", url: "https://example.com/cta" } }),
+    };
+    assert.equal((await request(ctaPath, { ...ctaOptions,
+      headers: { ...apiHeaders, "Content-Type": "application/json" } })).status, 401);
+    const dryRunCta = await request(ctaPath, { ...ctaOptions,
+      headers: { ...adminHeaders, "Content-Type": "application/json" } });
+    assert.equal(dryRunCta.status, 409);
+    assert.deepEqual(await dryRunCta.json(), { error: "MEK_DRY_RUN_BLOCKED" });
 
     await t.test("operação exige token administrativo e valida o fluxo sem enviar mensagens", async () => {
       for (const path of ["/operations", "/campaigns", "/leads"]) {

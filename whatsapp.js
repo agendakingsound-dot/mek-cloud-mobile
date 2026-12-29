@@ -1020,6 +1020,15 @@ export class WhatsAppManager {
     return this.sendMessageContent(remoteJid, { image: bytes, mimetype: mimeType, caption: text || undefined }, messageId);
   }
 
+  sendCtaUrl({ remoteJid, text, messageId, cta, bytes, mimeType }) {
+    const interactive = {
+      ...(text ? { body: text } : {}),
+      ...(bytes ? { header: { image: bytes, mimetype: mimeType } } : {}),
+      nativeFlow: { buttons: [{ type: "cta_url", text: cta.title, url: cta.url }] },
+    };
+    return this.sendMessageContent(remoteJid, { interactive }, messageId);
+  }
+
   async sendMessageContent(remoteJid, content, messageId) {
     const socket = this.socket;
     if (this.status !== "CONNECTED" || !socket) {

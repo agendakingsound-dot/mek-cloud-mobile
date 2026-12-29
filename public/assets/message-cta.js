@@ -12,10 +12,3 @@ export function normalizeMessageCta(value) {
     return null;
   }
 }
-
-export function messageWithCta(text, cta) {
-  const body = text.trim();
-  if (!cta) return body;
-  const link = cta.title + ": " + cta.url;
-  return !body || body === link ? link : body.endsWith("\n" + link) ? body : body + "\n\n" + link;
-}

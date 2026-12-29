@@ -467,7 +467,7 @@ function renderOutboxFailures(messages) {
       (attempts === 1 ? " tentativa" : " tentativas") : "", formattedDate(message.updated_at),
       message.id ? "Mensagem #" + message.id : ""].filter(Boolean).join(" · ");
     row.append(label, details);
-    if (message.status === "FAILED" && message.error_code === "RETRY_EXHAUSTED" && message.id) {
+    if (message.status === "FAILED" && ["RETRY_EXHAUSTED", "CTA_RETRY_EXHAUSTED"].includes(message.error_code) && message.id) {
       const button = document.createElement("button");
       button.className = "button button-secondary";
       button.type = "button";

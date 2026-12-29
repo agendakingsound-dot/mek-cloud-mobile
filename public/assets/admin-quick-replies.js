@@ -1,4 +1,4 @@
-import { messageWithCta, normalizeMessageCta } from "./message-cta.js";
+import { normalizeMessageCta } from "./message-cta.js";
 
 const endpoint = "/api/admin/inbox/quick-replies";
 const imageTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
@@ -97,19 +97,19 @@ export function createQuickReplyMedia({ panel, dialog, onUnauthorized }) {
     const urlField = element("label", "URL HTTPS", "field");
     titleField.append(title);
     urlField.append(url);
-    const preview = element("p", reply.cta ? messageWithCta("", reply.cta) : "", "form-help");
+    const preview = element("p", reply.cta ? reply.cta.title + " → " + reply.cta.url : "", "form-help");
     preview.setAttribute("aria-live", "polite");
-    const save = element("button", "Salvar link", "button button-secondary");
-    const remove = element("button", "Remover link", "button button-quiet");
+    const save = element("button", "Salvar botão", "button button-secondary");
+    const remove = element("button", "Remover botão", "button button-quiet");
     remove.type = "button";
     remove.hidden = !reply.cta;
     form.append(titleField, urlField, preview, save, remove);
-    editor.append(element("summary", reply.cta ? "Editar botão/link" : "Adicionar botão/link"), form);
+    editor.append(element("summary", reply.cta ? "Editar botão" : "Adicionar botão"), form);
     let busy = false;
     const currentCta = () => normalizeMessageCta({ title: title.value, url: url.value });
     form.addEventListener("input", () => {
       const cta = currentCta();
-      preview.textContent = cta ? messageWithCta("", cta) : "Informe um título e uma URL HTTPS válida.";
+      preview.textContent = cta ? cta.title + " → " + cta.url : "Informe um título e uma URL HTTPS válida.";
     });
     async function persist(cta) {
       if (!scope || busy) return;
@@ -120,11 +120,11 @@ export function createQuickReplyMedia({ panel, dialog, onUnauthorized }) {
         await request(url, current.token, new AbortController(), {
           method: "PATCH", contentType: "application/json", body: JSON.stringify({ cta }),
         });
-        if (scope?.id === current.id && scope?.token === current.token) await loadReplies("Link atualizado.");
+        if (scope?.id === current.id && scope?.token === current.token) await loadReplies("Botão atualizado.");
       } catch (error) {
         if (scope?.id !== current.id || scope?.token !== current.token) return;
         if (error.status === 401) onUnauthorized();
-        else preview.textContent = "Não foi possível salvar o link.";
+        else preview.textContent = "Não foi possível salvar o botão.";
       } finally {
         busy = save.disabled = remove.disabled = false;
       }

@@ -3,7 +3,7 @@
 import { accountCaption } from "./account-selection.js";
 import { createQuickReplyLinkPreview, createQuickReplyMediaPreview, createQuickReplyPicker, quickReplyLink } from "./conversation-quick-replies.js";
 
-import { messageWithCta, normalizeMessageCta } from "./message-cta.js";
+import { normalizeMessageCta } from "./message-cta.js";
 
 const byId = (id) => document.getElementById(id);
 const ui = {
@@ -129,6 +129,7 @@ const attachmentLimit = 25 * 1024 * 1024;
 const cacheLimit = 48 * 1024 * 1024;
 const maxCachedAttachments = 12;
 const queuedMessageStatuses = {
+  CTA_PENDING: "Na fila",
   PENDING: "Na fila de envio",
   RETRY_WAIT: "Aguardando nova tentativa",
   PROCESSING: "Enviando",
@@ -150,6 +151,8 @@ const sendErrors = {
   WHATSAPP_NOT_CONNECTED: "A conta de envio está offline. Confira as contas disponíveis neste chat.",
   CONVERSATION_PHONE_UNAVAILABLE: "O CRM ainda não tem um telefone confirmado para este contato.",
   MEK_DRY_RUN_BLOCKED: "O envio está indisponível enquanto o modo de teste estiver ativo.",
+  CTA_UNSUPPORTED_PROVIDER: "A conta de envio não oferece suporte ao botão.",
+  INVALID_CTA_URL: "Informe um título e uma URL HTTPS válida para o botão.",
   REQUEST_ID_CONFLICT: "O envio anterior já está registrado. Confira o histórico da conversa.",
   INVALID_PHONE_NUMBER: "Confira o número de destino.",
   INVALID_MESSAGE: "Escreva uma mensagem de até 4.000 caracteres.",
@@ -891,19 +894,19 @@ function discardUnavailableDraftMedia(draft, code) {
 
 function wantsDraftLinkPreview(draft, target, accountId) {
   return Boolean(!draft.media && target.inboxConversationKey && accountId &&
-    draft.linkPreviewAccountId === accountId && quickReplyLink(draft.text));
+    !draft.cta && draft.linkPreviewAccountId === accountId && quickReplyLink(draft.text));
 }
 
 function updateDraftCta(draft, locked, limit) {
   const fields = draft.cta;
   const cta = normalizeMessageCta(fields);
-  const tooLong = messageWithCta(draft.text, cta).length > limit;
+  const tooLong = draft.text.trim().length > limit;
   if (ctaTitle.value !== (fields?.title ?? "")) ctaTitle.value = fields?.title ?? "";
   if (ctaUrl.value !== (fields?.url ?? "")) ctaUrl.value = fields?.url ?? "";
   ctaPreview.textContent = fields && !cta ? "Informe um título e uma URL HTTPS válida."
-    : tooLong ? "A mensagem com o link ultrapassa o limite de caracteres."
-    : cta ? "Prévia do link clicável · " + messageWithCta("", cta)
-    : "O destinatário recebe o link clicável junto com a mensagem.";
+    : tooLong ? "A mensagem ultrapassa o limite de caracteres."
+    : cta ? "Botão · " + cta.title + " → " + cta.url
+    : "O botão abre o endereço no WhatsApp do destinatário.";
   ctaTitle.disabled = ctaUrl.disabled = ctaRemove.disabled = locked;
   ctaRemove.hidden = !fields;
   return { cta, invalid: Boolean(fields && !cta) || tooLong };
@@ -1685,7 +1688,7 @@ async function sendDraft() {
   const originalSession = state.session;
   const draft = draftFor(thread.contact.key);
   const cta = messenger ? null : normalizeMessageCta(draft.cta);
-  const message = messageWithCta(draft.text, cta);
+  const message = draft.text.trim();
   if ((!message && !draft.media) || (draft.cta && !cta) || message.length > ui.draft.maxLength || draft.sending) return;
   if (!draft.attempt) {
     const account = eligibleReplyAccounts(thread, target).find(item => item.id === thread.replyAccountId);
@@ -1696,9 +1699,11 @@ async function sendDraft() {
       return;
     }
     draft.attempt = {
-      account, path: messenger ? "/api/admin/messages/messenger" : "/api/admin/messages/text",
+      account, path: messenger ? "/api/admin/messages/messenger" :
+        cta ? "/api/admin/messages/cta-url" : "/api/admin/messages/text",
       body: {
         ...destination, message, requestId: requestId(),
+        ...(cta ? { cta } : {}),
         ...(media ? { quickReplyMediaId: media.id, quickReplyMediaRevision: media.revision } : {}),
         ...(wantsDraftLinkPreview(draft, target, account.id) ? { quickReplyLinkPreview: true } : {}),
       },

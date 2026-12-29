@@ -399,12 +399,12 @@ async function recordOutboundEvent(account, message, sendResult, requestId) {
   }).catch(error => console.error("[AUTOMATIONS][OUTBOUND_EVENT]", error.code || error.name));
 }
 
-async function enqueueAdminText(req, res, requestId, target, content, { quickReplyMedia, quickReplyLinkPreview } = {}) {
+async function enqueueAdminText(req, res, requestId, target, content, { quickReplyMedia, quickReplyLinkPreview, cta } = {}) {
   try {
     const queued = await outbox.enqueue({
       accountId: req.mekAccount.id, requestId, content, ...target,
       allowFailover: Boolean(target.conversationId && target.phone),
-      quickReplyMedia, quickReplyLinkPreview,
+      quickReplyMedia, quickReplyLinkPreview, cta,
     });
     if (queued.conflict) return res.status(409).json({ ok: false, requestId, error: "REQUEST_ID_CONFLICT" });
     let message = queued.message;
@@ -412,7 +412,7 @@ async function enqueueAdminText(req, res, requestId, target, content, { quickRep
       try { message = await outbox.dispatch(message.id) || message; }
       catch (error) { console.error("[OUTBOX][DISPATCH]", error.code || error.name); }
     }
-    const waiting = ["PENDING", "PROCESSING", "RETRY_WAIT"].includes(message.status);
+    const waiting = ["PENDING", "PROCESSING", "RETRY_WAIT", "CTA_PENDING"].includes(message.status);
     res.status(queued.duplicate ? 200 : waiting ? 202 : 201).json({
       ok: !["FAILED", "ERROR"].includes(message.status), requestId, duplicate: queued.duplicate,
       status: message.status, whatsappMessageId: message.whatsapp_message_id ?? null,
@@ -435,7 +435,8 @@ async function sendTextMessage(req, res) {
     return res.status(409).json({ error: "MEK_DRY_RUN_BLOCKED" });
   }
   const { messageStore, manager: whatsapp, initialized, retiring } = req.mekAccount;
-  const admin = req.path === "/api/admin/messages/text";
+  const nativeCta = req.path === "/api/admin/messages/cta-url";
+  const admin = nativeCta || req.path === "/api/admin/messages/text";
   if (retiring || (!admin && !initialized)) {
     return res.status(503).json({ error: "MESSAGING_NOT_READY" });
   }
@@ -444,7 +445,11 @@ async function sendTextMessage(req, res) {
   const sharedKey = req.body?.inboxConversationKey;
   const imageId = req.body?.quickReplyMediaId;
   const imageRevision = req.body?.quickReplyMediaRevision;
-  const preview = admin && sharedKey !== undefined && req.body?.quickReplyLinkPreview === true;
+  const cta = nativeCta ? normalizeMessageCta(req.body?.cta) : null;
+  if (nativeCta ? (!cta || req.mekAccount.provider !== "BAILEYS") : req.body?.cta !== undefined) {
+    return res.status(400).json({ error: "INVALID_CTA_URL" });
+  }
+  const preview = admin && !cta && sharedKey !== undefined && req.body?.quickReplyLinkPreview === true;
   let quickReplyMedia;
   if (admin && (imageId !== undefined || imageRevision !== undefined)) {
     if (sharedKey === undefined || req.mekAccount.provider !== "BAILEYS" || !req.mekAccount.sessionId ||
@@ -454,7 +459,7 @@ async function sendTextMessage(req, res) {
     quickReplyMedia = { id: imageId, revision: imageRevision, sessionId: req.mekAccount.sessionId };
   }
 
-  if ((!text && !quickReplyMedia) || text.length > 4000) {
+  if ((!text && !quickReplyMedia && !cta) || text.length > 4000) {
     return res.status(400).json({
       error: "INVALID_MESSAGE",
       message: "A mensagem deve conter entre 1 e 4000 caracteres.",
@@ -496,7 +501,7 @@ async function sendTextMessage(req, res) {
     }
   }
   if (admin) return enqueueAdminText(req, res, requestId, target, text,
-    { quickReplyMedia, quickReplyLinkPreview: preview && !quickReplyMedia });
+    { quickReplyMedia, quickReplyLinkPreview: preview && !quickReplyMedia, cta });
   const { phone, remoteJid } = target;
   const messageId = generateMessageIDV2();
   let reservation;
@@ -568,6 +573,7 @@ async function sendTextMessage(req, res) {
 
 app.post("/api/v1/messages/text", requireApi, selectAccount, sendTextMessage);
 app.post("/api/admin/messages/text", requireAdmin, selectAccount, sendTextMessage);
+app.post("/api/admin/messages/cta-url", requireAdmin, selectAccount, sendTextMessage);
 
 app.get("/api/admin/outbox/failures", requireAdmin, async (_req, res) => {
   if (!outbox || !schemaReady) return res.status(503).json({ error: "MESSAGE_STORE_UNAVAILABLE" });
